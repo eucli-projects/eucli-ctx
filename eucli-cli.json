@@ -1,0 +1,21 @@
+{
+  "id": "eucli-ctx",
+  "name": "eucli-ctx",
+  "description": "Preset-driven context aggregation and retrieval CLI for AI agents (ectx)",
+  "versionSource": "version.json",
+  "package": {
+    "windowsExecutable": "ectx.exe",
+    "include": [
+      "README.md",
+      "docs/README.md",
+      "docs/overview.md",
+      "docs/protocol.md",
+      "docs/presets.md",
+      "docs/usage.md",
+      "docs/development.md"
+    ]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}

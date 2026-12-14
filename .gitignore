@@ -1,2 +1,8 @@
+/dist/
+/ectx.exe
+/ectx
+*.test
+*.out
+ectx-data/
 .DS_Store
 Thumbs.db
