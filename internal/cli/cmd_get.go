@@ -8,72 +8,78 @@ import (
 
 	"eucli-ctx/internal/engine"
 	"eucli-ctx/internal/exitcode"
+	"eucli-ctx/internal/model"
 	"eucli-ctx/internal/protocol"
 )
 
 type getOptions struct {
 	vars           map[string]string
 	varsFile       string
-	maxChars       int
+	varsFileSet    bool
+	maxChars       *int
 	fetchTimeoutMs int
 	dryRun         bool
 	rawOutput      bool
 }
 
-func parseGetFlags(args []string) (getOptions, error) {
+func parseGetFlags(args []string) (string, getOptions, error) {
 	opts := getOptions{vars: make(map[string]string)}
-	for i := 0; i < len(args); i++ {
-		if err := applyGetFlag(args, &i, &opts); err != nil {
-			return opts, err
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{
+			"--var":              true,
+			"--vars-file":        true,
+			"--max-chars":        true,
+			"--fetch-timeout-ms": true,
+		},
+		map[string]bool{
+			"--dry-run": true,
+			"--raw":     true,
+		},
+	)
+	if err != nil {
+		return "", opts, err
+	}
+	if len(pos) != 1 {
+		return "", opts, exitcode.InvalidArg("get 需要唯一位置参数：<预设名>（运行 `ectx help get` 查看用法）")
+	}
+	for _, f := range flags {
+		if err := applyGetParsedFlag(f, &opts); err != nil {
+			return "", opts, err
 		}
 	}
-	return opts, nil
+	return pos[0], opts, nil
 }
 
-func applyGetFlag(args []string, idx *int, opts *getOptions) error {
-	name, inline, hasInline := splitFlagToken(args[*idx])
-	switch name {
+func applyGetParsedFlag(f parsedFlag, opts *getOptions) error {
+	switch f.Name {
 	case "--dry-run":
 		opts.dryRun = true
-		return nil
 	case "--raw":
 		opts.rawOutput = true
-		return nil
 	case "--var":
-		raw, err := resolveFlagVal(args, idx, name, inline, hasInline)
-		if err != nil {
-			return err
-		}
-		k, v, err := parseKeyValue(name, raw)
+		k, v, err := parseKeyValue(f.Name, f.Value)
 		if err != nil {
 			return err
 		}
 		opts.vars[k] = v
 	case "--vars-file":
-		raw, err := resolveFlagVal(args, idx, name, inline, hasInline)
-		if err != nil {
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
 			return err
 		}
-		opts.varsFile = raw
+		opts.varsFile = f.Value
+		opts.varsFileSet = true
 	case "--max-chars":
-		raw, err := resolveFlagVal(args, idx, name, inline, hasInline)
-		if err != nil {
-			return err
-		}
-		v, err := parseIntFlag(name, raw)
+		v, err := parseIntFlag(f.Name, f.Value)
 		if err != nil {
 			return err
 		}
 		if v < 0 {
 			return exitcode.InvalidArg("--max-chars 不能为负数")
 		}
-		opts.maxChars = v
+		opts.maxChars = &v
 	case "--fetch-timeout-ms":
-		raw, err := resolveFlagVal(args, idx, name, inline, hasInline)
-		if err != nil {
-			return err
-		}
-		v, err := parseIntFlag(name, raw)
+		v, err := parseIntFlag(f.Name, f.Value)
 		if err != nil {
 			return err
 		}
@@ -81,19 +87,12 @@ func applyGetFlag(args []string, idx *int, opts *getOptions) error {
 			return exitcode.InvalidArg("--fetch-timeout-ms 必须大于 0")
 		}
 		opts.fetchTimeoutMs = v
-	default:
-		return exitcode.InvalidArg(fmt.Sprintf("get 未知选项或参数：%s", args[*idx]))
 	}
 	return nil
 }
 
 func (e *runtimeEnv) runGet(ctx context.Context, args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "--") {
-		return exitcode.InvalidArg("get 需要位置参数：<预设名>（运行 `ectx help get` 查看用法）")
-	}
-	presetName := args[0]
-
-	opts, err := parseGetFlags(args[1:])
+	presetName, opts, err := parseGetFlags(args)
 	if err != nil {
 		return err
 	}
@@ -101,7 +100,7 @@ func (e *runtimeEnv) runGet(ctx context.Context, args []string) error {
 		return exitcode.InvalidArg("--raw 与 --json 互斥，请二选一")
 	}
 
-	vars, err := e.mergeVars(opts.varsFile, opts.vars)
+	vars, err := e.mergeVars(opts.varsFileSet, opts.varsFile, opts.vars)
 	if err != nil {
 		return err
 	}
@@ -159,8 +158,8 @@ func (e *runtimeEnv) runGet(ctx context.Context, args []string) error {
 	return nil
 }
 
-func (e *runtimeEnv) mergeVars(varsFile string, cliVars map[string]string) (map[string]string, error) {
-	if varsFile == "" {
+func (e *runtimeEnv) mergeVars(varsFileSet bool, varsFile string, cliVars map[string]string) (map[string]string, error) {
+	if !varsFileSet {
 		return cliVars, nil
 	}
 	loaded, err := e.loadVarsFile(varsFile)
@@ -183,15 +182,21 @@ func (e *runtimeEnv) loadVarsFile(pathOrDash string) (map[string]string, error) 
 		return nil, err
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := model.DecodeStrictJSON(raw, &obj); err != nil {
 		return nil, exitcode.InvalidArg(fmt.Sprintf("解析 --vars-file JSON 对象失败：%v", err))
 	}
 	out := make(map[string]string, len(obj))
 	for k, v := range obj {
-		if s, ok := v.(string); ok {
-			out[k] = s
-		} else {
-			out[k] = fmt.Sprint(v)
+		if err := model.ValidateVarName(k); err != nil {
+			return nil, err
+		}
+		switch tv := v.(type) {
+		case string:
+			out[k] = tv
+		case float64, bool:
+			out[k] = fmt.Sprint(tv)
+		default:
+			return nil, exitcode.InvalidArg(fmt.Sprintf("--vars-file 中变量 %q 的值必须为字符串、数字或布尔标量，禁止 null/对象/数组", k))
 		}
 	}
 	return out, nil
@@ -214,6 +219,9 @@ func printPlan(e *runtimeEnv, plan *engine.ExecutionPlan, isDryRun bool) {
 			pairs = append(pairs, fmt.Sprintf("%s=%s", k, plan.Vars[k]))
 		}
 		e.outf("生效变量：%s\n", strings.Join(pairs, ", "))
+	}
+	if len(plan.MissingVars) > 0 {
+		e.outf("未传必填变量（预览保留占位符）：%s\n", strings.Join(plan.MissingVars, ", "))
 	}
 	e.outf("拉取步骤（共 %d 步）：\n", len(plan.Steps))
 	for _, s := range plan.Steps {

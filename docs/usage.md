@@ -35,9 +35,9 @@
 | --- | --- | --- |
 | 默认文本 | 面向 AI 与人类直读 | 每个上下文片段带清晰来源标题、出处元信息与分隔边界；如有可选降级告警或截断提示，会在顶部与对应片段显式标明 |
 | `--raw` | 纯文本管道拼接 | 仅输出纯净内容正文（多段间以换行分隔），适合极简钩子脚本 |
-| `--json` | 机器与程序消费 | 输出结构稳定的 JSON（含 `ok`、`requestId`、`preset`、`resolvedPresets`、`items`、`warnings`、`stats` 与错误 `error` 对象） |
+| `--json` | 机器与程序消费 | 顶层含 `ok`、`command`、`data`、`meta`；其中 `get` 的结果对象位于 `data`（含 `requestId`、`preset`、`resolvedPresets`、`items`、`warnings`、`stats`），失败时顶层含 `error` 对象 |
 
-当传入 `--max-chars <N>`（或配置了 `defaultMaxChars > 0`）且聚合正文超出预算时，`ectx` 会按顺序截断并附带显式截断标记（JSON 中标明 `truncated: true`）。
+当传入 `--max-chars <N>`（或配置了 `defaultMaxChars > 0`；传入 `--max-chars 0` 可显式解除上限）且聚合正文超出预算时，`ectx` 会按顺序截断并短路跳过后续上游调用，同时附带显式截断标记（`data.stats.truncated: true`）。
 
 ---
 

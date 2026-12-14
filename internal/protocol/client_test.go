@@ -192,6 +192,15 @@ func TestExecHelperProcess(t *testing.T) {
 	case "spam":
 		fmt.Fprint(os.Stdout, strings.Repeat("X", 8192))
 		os.Exit(0)
+	case "stderr-flood":
+		// Write >128KB to stderr (exceeding OS 64KB pipe buffer) before writing valid stdout JSON.
+		fmt.Fprint(os.Stderr, strings.Repeat("E", 160*1024))
+		_ = json.NewEncoder(os.Stdout).Encode(model.FetchResponse{
+			ProtocolVersion: 1,
+			OK:              true,
+			Items:           []model.ContextItem{{ID: "sf1", Content: "survived stderr flood"}},
+		})
+		os.Exit(0)
 	case "crash":
 		fmt.Fprintln(os.Stderr, "boom diagnostic detail")
 		os.Exit(7)
@@ -258,6 +267,14 @@ func TestExecProbeFetchTimeoutAndLimit(t *testing.T) {
 	appErr = exitcode.FromError(err)
 	if appErr == nil || appErr.Code != "UPSTREAM_PROTOCOL_ERROR" {
 		t.Fatalf("expected UPSTREAM_PROTOCOL_ERROR for spam, got %+v", appErr)
+	}
+
+	// Large stderr flood (>128KB) must NOT deadlock child process.
+	fetchFlood, err := client.Fetch(context.Background(), "exec-flood", u, model.FetchRequest{
+		Params: map[string]any{"mode": "stderr-flood"},
+	}, 3000)
+	if err != nil || len(fetchFlood.Items) != 1 || fetchFlood.Items[0].Content != "survived stderr flood" {
+		t.Fatalf("stderr flood caused failure or deadlock: resp=%+v err=%v", fetchFlood, err)
 	}
 
 	// Hanging child process killed promptly on timeout.

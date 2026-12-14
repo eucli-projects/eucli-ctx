@@ -120,13 +120,15 @@
       "meta": {}
     }
   ],
-  "warnings": []
+  "warnings": ["可选提示文本（string[]）"]
 }
 ```
 
-片段字段约束：
-- `content`（必填字符串）：上下文正文。
-- `id`、`title`、`source`、`format`、`version`、`meta` 均为可选增强字段（`format` 缺省按 `text` 处理）。
+字段约束：
+- `items`（必填数组）：命中结果列表（可为空数组 `[]`，但不得缺失或为 `null`）。
+- 片段 `content`（必填字符串）：上下文正文。
+- 片段 `id`、`title`、`source`、`format`、`version`、`meta` 均为可选增强字段（`format` 缺省按 `text` 处理）。
+- `warnings`（可选字符串数组 `string[]`）：上游附加提示。
 
 ### 3.5 标准错误响应（`probe` 与 `fetch` 通用）
 
