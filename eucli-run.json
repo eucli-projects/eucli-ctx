@@ -1,0 +1,26 @@
+{
+  "$comment": "eucli-ctx 动作清单（eucli-run.json）：底层按测试主题原子化，上层薄封装按动作名自由叠层编排。",
+  "actions": {
+    "build": "go build -trimpath -buildvcs=false -ldflags=\"-s -w -buildid=\" -o dist/ectx.exe ./cmd/ectx",
+    "test": "go test -count=1 ./...",
+    "vet": "go vet ./...",
+    "fmt-check": "pwsh -NoProfile -NonInteractive -Command \"$out = gofmt -l .; if ($out) { $out; exit 1 }\"",
+    "version": "go run ./cmd/ectx --version",
+    "atom-static-lint": "go -C .dev-tools run ./cmd/verify-static-lint --root ..",
+    "atom-version-check": "go -C .dev-tools run ./cmd/verify-static-lint --root .. --version-only",
+    "atom-secret-scan": "go -C .dev-tools run ./cmd/verify-secret-scan --root .. --mode all",
+    "atom-test-unit": "go test -count=1 ./internal/...",
+    "atom-test-property": "go test -count=1 -run \"^TestProperty|^Fuzz\" ./tests/...",
+    "atom-test-e2e": "go test -count=1 -run \"^TestE2E\" ./tests/...",
+    "atom-test-bench": "go test -run NONE -bench . -benchmem ./tests/...",
+    "atom-test-devtools": "go -C .dev-tools test -count=1 ./...",
+    "testdata-list": "go -C .dev-tools run ./cmd/eucli-testdata list",
+    "atom-verify-testdata": "go -C .dev-tools run ./cmd/verify-testdata --root ..",
+    "atom-verify-repro-build": "go -C .dev-tools run ./cmd/verify-repro-build --root ..",
+    "verify-static": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('atom-static-lint','atom-secret-scan','atom-version-check')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
+    "verify-unit": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('atom-test-unit','atom-test-property','atom-test-devtools')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
+    "verify-e2e": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('atom-test-e2e','atom-verify-testdata','atom-verify-repro-build')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
+    "verify-fast": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('verify-static','verify-unit')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
+    "verify-all": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('verify-static','verify-unit','verify-e2e')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\""
+  }
+}
