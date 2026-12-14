@@ -11,12 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"eucli-ctx/internal/exitcode"
 	"eucli-ctx/internal/model"
@@ -146,6 +148,13 @@ func (c *Client) Fetch(ctx context.Context, reqID string, u model.Upstream, req 
 	if err := validateProtocolResponse(resp.ProtocolVersion, resp.OK, resp.Error, u.ID, "fetch"); err != nil {
 		return nil, err
 	}
+	if resp.Items == nil {
+		return nil, exitcode.UpstreamErr(
+			"UPSTREAM_PROTOCOL_ERROR",
+			fmt.Sprintf("上游 %q 返回成功响应但缺少必填数组字段 items（fetch）", u.ID),
+			nil,
+		).WithDetail("upstream", u.ID).WithDetail("stage", "fetch")
+	}
 	return &resp, nil
 }
 
@@ -181,8 +190,21 @@ func (c *Client) doHTTP(
 	}
 	defer transport.CloseIdleConnections()
 
-	httpClient := &http.Client{Transport: transport}
 	targetURL := strings.TrimRight(u.Endpoint, "/") + pathSuffix
+	originURL, _ := url.Parse(targetURL)
+
+	httpClient := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if originURL == nil || !sameOrigin(originURL, req.URL) {
+				return fmt.Errorf("禁止跨源 HTTP 重定向至 %s（防止凭据与请求体泄漏）", model.SanitizeURL(req.URL.String()))
+			}
+			if len(via) >= 5 {
+				return fmt.Errorf("HTTP 重定向次数过多")
+			}
+			return nil
+		},
+	}
 
 	var bodyReader io.Reader
 	if payload != nil {
@@ -219,9 +241,17 @@ func (c *Client) doHTTP(
 				err,
 			).WithDetail("upstream", u.ID).WithDetail("stage", stage).WithDetail("timeoutMs", stageTimeout.Milliseconds())
 		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && strings.Contains(urlErr.Error(), "禁止跨源 HTTP 重定向") {
+			return nil, exitcode.UpstreamErr(
+				"UPSTREAM_PROTOCOL_ERROR",
+				fmt.Sprintf("上游 %q（%s）：%v", u.ID, stage, urlErr.Err),
+				err,
+			).WithDetail("upstream", u.ID).WithDetail("stage", stage)
+		}
 		return nil, exitcode.UpstreamErr(
 			"UPSTREAM_UNREACHABLE",
-			fmt.Sprintf("上游 %q 无法连通（%s）：%v", u.ID, targetURL, err),
+			fmt.Sprintf("上游 %q 无法连通（%s）：%v", u.ID, model.SanitizeURL(targetURL), sanitizeError(err)),
 			err,
 		).WithDetail("upstream", u.ID).WithDetail("stage", stage)
 	}
@@ -240,7 +270,6 @@ func (c *Client) doHTTP(
 	}
 
 	if resp.StatusCode >= 400 {
-		// Allow structured ECP error responses even on 4xx/5xx HTTP codes.
 		if isECPErrorEnvelope(body) {
 			return body, nil
 		}
@@ -252,6 +281,24 @@ func (c *Client) doHTTP(
 		).WithDetail("upstream", u.ID).WithDetail("httpStatus", resp.StatusCode)
 	}
 	return body, nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func sanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Sprintf("%s %q: %v", urlErr.Op, model.SanitizeURL(urlErr.URL), urlErr.Err)
+	}
+	return err.Error()
 }
 
 func (c *Client) doExec(
@@ -323,7 +370,9 @@ func (c *Client) doExec(
 		outCh <- readRes{data: data, err: rErr}
 	}()
 	go func() {
+		// Capture up to MaxStderrDiagnosticBytes and always drain the rest so child never deadlocks on pipe buffer.
 		data, rErr := io.ReadAll(io.LimitReader(stderrPipe, model.MaxStderrDiagnosticBytes+1))
+		_, _ = io.Copy(io.Discard, stderrPipe)
 		errCh <- readRes{data: data, err: rErr}
 	}()
 
@@ -391,6 +440,13 @@ func isECPErrorEnvelope(body []byte) bool {
 }
 
 func decodeEnvelope(body []byte, upstreamID, stage string, dst any) error {
+	if !utf8.Valid(body) {
+		return exitcode.UpstreamErr(
+			"UPSTREAM_PROTOCOL_ERROR",
+			fmt.Sprintf("上游 %q 响应包含非法 UTF-8 字节序列（%s）", upstreamID, stage),
+			nil,
+		).WithDetail("upstream", upstreamID).WithDetail("stage", stage)
+	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return exitcode.UpstreamErr(
@@ -399,11 +455,20 @@ func decodeEnvelope(body []byte, upstreamID, stage string, dst any) error {
 			nil,
 		).WithDetail("upstream", upstreamID).WithDetail("stage", stage)
 	}
-	if err := json.Unmarshal(trimmed, dst); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
 		return exitcode.UpstreamErr(
 			"UPSTREAM_PROTOCOL_ERROR",
 			fmt.Sprintf("上游 %q 返回非法 JSON（%s）：%v", upstreamID, stage, err),
 			err,
+		).WithDetail("upstream", upstreamID).WithDetail("stage", stage)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return exitcode.UpstreamErr(
+			"UPSTREAM_PROTOCOL_ERROR",
+			fmt.Sprintf("上游 %q 响应 JSON 尾部存在多余数据（%s）", upstreamID, stage),
+			nil,
 		).WithDetail("upstream", upstreamID).WithDetail("stage", stage)
 	}
 	return nil

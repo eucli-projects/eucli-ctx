@@ -17,6 +17,8 @@ func (e *runtimeEnv) runHelp(args []string) int {
 
 func (e *runtimeEnv) showCommandHelp(cmd string, _ []string) int {
 	switch cmd {
+	case "help":
+		e.out(rootHelp())
 	case "get":
 		e.out(getHelp())
 	case "preset":
@@ -43,8 +45,8 @@ func rootHelp() string {
 
 命令:
   get       按具名预设拉取并聚合上游上下文
-  preset    管理上下文预设（list / show / set / remove / validate）
-  upstream  管理 ECP v1 上游服务与本地适配器（list / show / set / remove / probe）
+  preset    管理上下文预设（list / show / set / patch / remove / validate）
+  upstream  管理 ECP v1 上游服务与本地适配器（list / show / set / patch / remove / probe）
   config    管理全局便携配置（show / set / reset）
   guide     阅读内嵌多主题体系指南与 ECP v1 协议契约（无参数列目录 / <主题名> / all）
   version   输出当前版本号
@@ -80,7 +82,7 @@ func getHelp() string {
 选项:
   --var <KEY=VALUE>          传入运行时变量（可重复）
   --vars-file <PATH|->       从 JSON 对象文件或 stdin(-) 读取变量映射
-  --max-chars <N>            覆盖本次输出的字符预算上限（0 表示不限）
+  --max-chars <N>            覆盖本次输出的字符预算上限（0 表示不限，可覆盖全局默认上限）
   --fetch-timeout-ms <N>     覆盖本次单步上游拉取超时（毫秒）
   --dry-run                  仅展开预设、校验变量并输出执行计划，不请求上游
   --raw                      仅输出纯净内容正文（省去片段元信息边框）
@@ -100,10 +102,11 @@ func presetHelp() string {
   ectx preset list [--tag <TAG>] [--json]
   ectx preset show <名称> [--resolved] [--var K=V ...] [--vars-file <PATH|->] [--json]
   ectx preset set <名称> (--file <PATH|-> | 快捷参数...) [--expected-version N] [--dry-run] [--json]
+  ectx preset patch <名称> [增量参数...] [--expected-version N] [--dry-run] [--json]
   ectx preset remove <名称> [--expected-version N] [--force] [--dry-run] [--json]
   ectx preset validate [<名称> | --all] [--json]
 
-set 快捷参数（与 --file 互斥）:
+set 快捷参数（整包写入，与 --file 互斥）:
   --upstream <ID>            指定单个来源的上游标识
   --params <JSON>            单来源参数 JSON 对象
   --params-file <PATH|->     从文件或 stdin(-) 读取单来源参数 JSON 对象
@@ -115,9 +118,18 @@ set 快捷参数（与 --file 互斥）:
   --desc <TEXT>              预设简介
   --tag <TAG>                预设标签（可重复）
 
+patch 增量参数（仅改动指定部分，保留其余字段）:
+  --desc <TEXT>              更新预设简介
+  --add-tag <TAG>            追加标签（可重复）
+  --remove-tag <TAG>         移除标签（可重复）
+  --add-include <预设名>     追加引用子预设（可重复）
+  --remove-include <预设名>  移除引用子预设（可重复）
+  --add-source-file <PATH|-> 从 JSON 文件或 stdin(-) 追加/更新一条 source
+  --remove-source <ID>       按来源 ID 移除一条 source
+
 示例:
   ectx preset set core-docs --file preset.json
-  ectx preset set dev-init --include core-docs --include test-specs --desc "开场合集"
+  ectx preset patch core-docs --add-tag v2 --desc "更新说明"
   ectx preset validate --all
 `
 }
@@ -129,14 +141,15 @@ func upstreamHelp() string {
   ectx upstream list [--json]
   ectx upstream show <ID> [--json]
   ectx upstream set <ID> (--spec-file <PATH|-> | --kind http|exec ...) [--expected-version N] [--dry-run] [--json]
+  ectx upstream patch <ID> [增量参数...] [--expected-version N] [--dry-run] [--json]
   ectx upstream remove <ID> [--expected-version N] [--force] [--dry-run] [--json]
   ectx upstream probe [<ID> | --all] [--json]
 
-set 参数（与 --spec-file 互斥）:
+set 参数（整包写入，与 --spec-file 互斥）:
   --kind <http|exec>         传输协议类型
   --desc <TEXT>              上游简介
   --endpoint <URL>           http 上游基准地址（如 http://127.0.0.1:18420）
-  --header <KEY=VALUE>       http 请求头（可重复；展示时敏感头自动脱敏）
+  --header <KEY=VALUE>       http 请求头（可重复；展示时敏感项自动脱敏）
   --command <CMD>            exec 上游可执行程序
   --arg <ARG>                exec 附加参数（可重复）
   --env <KEY=VALUE>          exec 附加环境变量（可重复；展示时敏感项自动脱敏）
@@ -145,10 +158,19 @@ set 参数（与 --spec-file 互斥）:
   --probe-timeout-ms <N>     覆盖探活超时（毫秒）
   --fetch-timeout-ms <N>     覆盖拉取超时（毫秒）
 
-示例:
-  ectx upstream set kb --kind http --endpoint http://127.0.0.1:18420 --header "Authorization=Bearer xxx"
-  ectx upstream set local-adapter --kind exec --command my-adapter --arg --ecp
-  ectx upstream probe kb --json
+patch 增量参数（仅改动指定部分，保留现有请求头/环境变量与超时）:
+  --desc <TEXT>              更新简介
+  --endpoint <URL>           更新 http 地址
+  --add-header <K=V>         新增或覆盖单个请求头
+  --remove-header <K>        删除单个请求头
+  --add-env <K=V>            新增或覆盖单个环境变量
+  --remove-env <K>           删除单个环境变量
+  --connect-timeout-ms <N>   更新建连超时（0 恢复全局默认）
+  --probe-timeout-ms <N>     更新探活超时（0 恢复全局默认）
+  --fetch-timeout-ms <N>     更新拉取超时（0 恢复全局默认）
+
+--spec-file JSON 示例:
+  {"kind":"http","description":"知识库","endpoint":"http://127.0.0.1:18420","headers":{"Authorization":"Bearer xxx"}}
 `
 }
 

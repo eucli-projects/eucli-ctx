@@ -14,6 +14,7 @@ import (
 )
 
 func strPtr(s string) *string { return &s }
+func intPtr(i int) *int       { return &i }
 
 func TestResolvePlanDiamondDedupCycleAndVars(t *testing.T) {
 	upstreams := map[string]model.Upstream{
@@ -169,7 +170,7 @@ func TestExecuteOptionalDegradeRequiredAbortAndUnicodeBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := Execute(context.Background(), planOpt, client, RunOptions{MaxChars: 7})
+	res, err := Execute(context.Background(), planOpt, client, RunOptions{MaxChars: intPtr(7)})
 	if err != nil {
 		t.Fatalf("optional degrade execution failed: %v", err)
 	}

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -14,7 +13,7 @@ import (
 
 func (e *runtimeEnv) runUpstream(args []string) error {
 	if len(args) == 0 {
-		return exitcode.InvalidArg("upstream 需要子命令：list / show / set / remove / probe（运行 `ectx help upstream` 查看用法）")
+		return exitcode.InvalidArg("upstream 需要子命令：list / show / set / patch / remove / probe（运行 `ectx help upstream` 查看用法）")
 	}
 	switch args[0] {
 	case "list":
@@ -23,12 +22,14 @@ func (e *runtimeEnv) runUpstream(args []string) error {
 		return e.runUpstreamShow(args[1:])
 	case "set":
 		return e.runUpstreamSet(args[1:])
+	case "patch":
+		return e.runUpstreamPatch(args[1:])
 	case "remove":
 		return e.runUpstreamRemove(args[1:])
 	case "probe":
 		return e.runUpstreamProbe(context.Background(), args[1:])
 	default:
-		return exitcode.InvalidArg(fmt.Sprintf("未知 upstream 子命令 %q（可用：list / show / set / remove / probe）", args[0]))
+		return exitcode.InvalidArg(fmt.Sprintf("未知 upstream 子命令 %q（可用：list / show / set / patch / remove / probe）", args[0]))
 	}
 }
 
@@ -84,14 +85,18 @@ func (e *runtimeEnv) runUpstreamList(args []string) error {
 }
 
 func (e *runtimeEnv) runUpstreamShow(args []string) error {
-	if len(args) != 1 || strings.HasPrefix(args[0], "--") {
-		return exitcode.InvalidArg("upstream show 需要唯一参数：<上游ID>")
+	pos, _, err := parseCommandArgs(args, nil, nil)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return exitcode.InvalidArg("upstream show 需要唯一位置参数：<上游ID>")
 	}
 	st, err := e.openStore()
 	if err != nil {
 		return err
 	}
-	u, err := st.GetUpstream(args[0])
+	u, err := st.GetUpstream(pos[0])
 	if err != nil {
 		return err
 	}
@@ -148,50 +153,74 @@ func (e *runtimeEnv) printUpstreamDetail(safe model.Upstream) {
 
 type upstreamSetOpts struct {
 	specFile        string
+	specFileSet     bool
 	usedInlineFlags bool
 	expectedVersion *int64
 	dryRun          bool
 	upstream        model.Upstream
 }
 
-func parseUpstreamSetFlags(id string, args []string) (upstreamSetOpts, error) {
-	opts := upstreamSetOpts{upstream: model.Upstream{ID: id}}
-	for i := 0; i < len(args); i++ {
-		if err := applyUpstreamSetFlag(args, &i, &opts); err != nil {
-			return opts, err
+func parseUpstreamSetFlags(args []string) (string, upstreamSetOpts, error) {
+	var opts upstreamSetOpts
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{
+			"--spec-file":          true,
+			"--kind":               true,
+			"--desc":               true,
+			"--endpoint":           true,
+			"--header":             true,
+			"--command":            true,
+			"--arg":                true,
+			"--env":                true,
+			"--work-dir":           true,
+			"--connect-timeout-ms": true,
+			"--probe-timeout-ms":   true,
+			"--fetch-timeout-ms":   true,
+			"--expected-version":   true,
+		},
+		map[string]bool{"--dry-run": true},
+	)
+	if err != nil {
+		return "", opts, err
+	}
+	if len(pos) != 1 {
+		return "", opts, exitcode.InvalidArg("upstream set 需要唯一位置参数：<上游ID>")
+	}
+	opts.upstream.ID = pos[0]
+	for _, f := range flags {
+		if err := applyUpstreamSetParsedFlag(f, &opts); err != nil {
+			return "", opts, err
 		}
 	}
-	return opts, nil
+	return pos[0], opts, nil
 }
 
-func applyUpstreamSetFlag(args []string, idx *int, opts *upstreamSetOpts) error {
-	name, inline, hasInline := splitFlagToken(args[*idx])
-	if name == "--dry-run" {
+func applyUpstreamSetParsedFlag(f parsedFlag, opts *upstreamSetOpts) error {
+	switch f.Name {
+	case "--dry-run":
 		opts.dryRun = true
-		return nil
-	}
-	raw, err := resolveFlagVal(args, idx, name, inline, hasInline)
-	if err != nil {
-		return err
-	}
-	switch name {
 	case "--spec-file":
-		opts.specFile = raw
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			return err
+		}
+		opts.specFile = f.Value
+		opts.specFileSet = true
 	case "--expected-version":
-		v, err := parseInt64Flag(name, raw)
+		v, err := parseExpectedVersion(f.Value)
 		if err != nil {
 			return err
 		}
-		opts.expectedVersion = &v
+		opts.expectedVersion = v
 	case "--connect-timeout-ms", "--probe-timeout-ms", "--fetch-timeout-ms":
-		v, err := parseIntFlag(name, raw)
+		v, err := parseIntFlag(f.Name, f.Value)
 		if err != nil {
 			return err
 		}
-		assignUpstreamTimeout(name, v, &opts.upstream)
+		assignUpstreamTimeout(f.Name, v, &opts.upstream)
 		opts.usedInlineFlags = true
 	default:
-		return applyUpstreamInlineFlag(name, raw, opts)
+		return applyUpstreamInlineFlag(f.Name, f.Value, opts)
 	}
 	return nil
 }
@@ -240,33 +269,27 @@ func applyUpstreamInlineFlag(name, raw string, opts *upstreamSetOpts) error {
 		u.Env[k] = v
 	case "--work-dir":
 		u.WorkDir = raw
-	default:
-		return exitcode.InvalidArg(fmt.Sprintf("upstream set 未知选项或参数：%s", name))
 	}
 	opts.usedInlineFlags = true
 	return nil
 }
 
 func (e *runtimeEnv) runUpstreamSet(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "--") {
-		return exitcode.InvalidArg("upstream set 需要位置参数：<上游ID>")
-	}
-	id := args[0]
-	opts, err := parseUpstreamSetFlags(id, args[1:])
+	id, opts, err := parseUpstreamSetFlags(args)
 	if err != nil {
 		return err
 	}
-	if opts.specFile != "" && opts.usedInlineFlags {
+	if opts.specFileSet && opts.usedInlineFlags {
 		return exitcode.InvalidArg("upstream set 中 --spec-file 与行内配置选项互斥，请二选一")
 	}
 
 	u := opts.upstream
-	if opts.specFile != "" {
+	if opts.specFileSet {
 		raw, err := e.readInputSource(opts.specFile)
 		if err != nil {
 			return err
 		}
-		if err := json.Unmarshal(raw, &u); err != nil {
+		if err := model.DecodeStrictJSON(raw, &u); err != nil {
 			return exitcode.InvalidArg(fmt.Sprintf("解析 --spec-file JSON 失败：%v", err))
 		}
 		if u.ID != "" && u.ID != id {
@@ -301,37 +324,229 @@ func (e *runtimeEnv) runUpstreamSet(args []string) error {
 	return nil
 }
 
-func (e *runtimeEnv) runUpstreamRemove(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "--") {
-		return exitcode.InvalidArg("upstream remove 需要位置参数：<上游ID>")
+type upstreamPatchOpts struct {
+	desc             *string
+	endpoint         *string
+	addHeaders       map[string]string
+	removeHeaders    []string
+	addEnv           map[string]string
+	removeEnv        []string
+	connectTimeoutMs *int
+	probeTimeoutMs   *int
+	fetchTimeoutMs   *int
+	expectedVersion  *int64
+	dryRun           bool
+	changed          bool
+}
+
+func parseUpstreamPatchFlags(args []string) (string, upstreamPatchOpts, error) {
+	opts := upstreamPatchOpts{
+		addHeaders: make(map[string]string),
+		addEnv:     make(map[string]string),
 	}
-	id := args[0]
-	rest := args[1:]
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{
+			"--desc":               true,
+			"--endpoint":           true,
+			"--add-header":         true,
+			"--remove-header":      true,
+			"--add-env":            true,
+			"--remove-env":         true,
+			"--connect-timeout-ms": true,
+			"--probe-timeout-ms":   true,
+			"--fetch-timeout-ms":   true,
+			"--expected-version":   true,
+		},
+		map[string]bool{"--dry-run": true},
+	)
+	if err != nil {
+		return "", opts, err
+	}
+	if len(pos) != 1 {
+		return "", opts, exitcode.InvalidArg("upstream patch 需要唯一位置参数：<上游ID>")
+	}
+	for _, f := range flags {
+		if err := applyUpstreamPatchFlag(f, &opts); err != nil {
+			return "", opts, err
+		}
+	}
+	return pos[0], opts, nil
+}
+
+func applyUpstreamPatchFlag(f parsedFlag, opts *upstreamPatchOpts) error {
+	switch f.Name {
+	case "--dry-run":
+		opts.dryRun = true
+		return nil
+	case "--expected-version":
+		v, err := parseExpectedVersion(f.Value)
+		if err != nil {
+			return err
+		}
+		opts.expectedVersion = v
+		return nil
+	case "--desc":
+		v := f.Value
+		opts.desc = &v
+	case "--endpoint":
+		v := f.Value
+		opts.endpoint = &v
+	case "--add-header":
+		k, v, err := parseKeyValue(f.Name, f.Value)
+		if err != nil {
+			return err
+		}
+		opts.addHeaders[k] = v
+	case "--remove-header":
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			return err
+		}
+		opts.removeHeaders = append(opts.removeHeaders, f.Value)
+	case "--add-env":
+		k, v, err := parseKeyValue(f.Name, f.Value)
+		if err != nil {
+			return err
+		}
+		opts.addEnv[k] = v
+	case "--remove-env":
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			return err
+		}
+		opts.removeEnv = append(opts.removeEnv, f.Value)
+	case "--connect-timeout-ms", "--probe-timeout-ms", "--fetch-timeout-ms":
+		v, err := parseIntFlag(f.Name, f.Value)
+		if err != nil {
+			return err
+		}
+		assignUpstreamPatchTimeout(f.Name, v, opts)
+	}
+	opts.changed = true
+	return nil
+}
+
+func assignUpstreamPatchTimeout(flagName string, v int, opts *upstreamPatchOpts) {
+	switch flagName {
+	case "--connect-timeout-ms":
+		opts.connectTimeoutMs = &v
+	case "--probe-timeout-ms":
+		opts.probeTimeoutMs = &v
+	case "--fetch-timeout-ms":
+		opts.fetchTimeoutMs = &v
+	}
+}
+
+func (e *runtimeEnv) runUpstreamPatch(args []string) error {
+	id, opts, err := parseUpstreamPatchFlags(args)
+	if err != nil {
+		return err
+	}
+	if !opts.changed {
+		return exitcode.InvalidArg("upstream patch 至少需要指定一个增量改动选项")
+	}
+
+	st, err := e.openStore()
+	if err != nil {
+		return err
+	}
+	saved, err := st.PatchUpstream(id, opts.expectedVersion, opts.dryRun, func(cur *model.Upstream) error {
+		return applyUpstreamPatchMutation(cur, opts)
+	})
+	if err != nil {
+		return err
+	}
+	safe := saved.RedactedCopy()
+	if e.globals.jsonOutput {
+		return e.emitJSON("upstream patch", map[string]any{"dryRun": opts.dryRun, "upstream": safe})
+	}
+	if opts.dryRun {
+		e.outf("[预演] 将增量更新上游 %s [%s]（目标版本：%d），未写入磁盘。\n", safe.ID, safe.Kind, safe.Version)
+		return nil
+	}
+	e.outf("已增量更新上游 %s [%s]（版本：%d）。\n", safe.ID, safe.Kind, safe.Version)
+	return nil
+}
+
+func applyUpstreamPatchMutation(cur *model.Upstream, opts upstreamPatchOpts) error {
+	if opts.desc != nil {
+		cur.Description = *opts.desc
+	}
+	if opts.endpoint != nil {
+		cur.Endpoint = *opts.endpoint
+	}
+	if opts.connectTimeoutMs != nil {
+		cur.ConnectTimeoutMs = *opts.connectTimeoutMs
+	}
+	if opts.probeTimeoutMs != nil {
+		cur.ProbeTimeoutMs = *opts.probeTimeoutMs
+	}
+	if opts.fetchTimeoutMs != nil {
+		cur.FetchTimeoutMs = *opts.fetchTimeoutMs
+	}
+	if len(opts.removeHeaders) > 0 && cur.Headers != nil {
+		for _, k := range opts.removeHeaders {
+			delete(cur.Headers, k)
+		}
+	}
+	if len(opts.addHeaders) > 0 {
+		nextHeaders := make(map[string]string, len(cur.Headers)+len(opts.addHeaders))
+		for k, v := range cur.Headers {
+			nextHeaders[k] = v
+		}
+		for k, v := range opts.addHeaders {
+			nextHeaders[k] = v
+		}
+		cur.Headers = nextHeaders
+	}
+	if len(opts.removeEnv) > 0 && cur.Env != nil {
+		for _, k := range opts.removeEnv {
+			delete(cur.Env, k)
+		}
+	}
+	if len(opts.addEnv) > 0 {
+		nextEnv := make(map[string]string, len(cur.Env)+len(opts.addEnv))
+		for k, v := range cur.Env {
+			nextEnv[k] = v
+		}
+		for k, v := range opts.addEnv {
+			nextEnv[k] = v
+		}
+		cur.Env = nextEnv
+	}
+	return nil
+}
+
+func (e *runtimeEnv) runUpstreamRemove(args []string) error {
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{"--expected-version": true},
+		map[string]bool{"--force": true, "--dry-run": true},
+	)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return exitcode.InvalidArg("upstream remove 需要唯一位置参数：<上游ID>")
+	}
+	id := pos[0]
 
 	var (
 		expectedVersion *int64
 		force           bool
 		dryRun          bool
 	)
-	for i := 0; i < len(rest); i++ {
-		name, inline, hasInline := splitFlagToken(rest[i])
-		switch name {
+	for _, f := range flags {
+		switch f.Name {
 		case "--force":
 			force = true
 		case "--dry-run":
 			dryRun = true
 		case "--expected-version":
-			raw, err := resolveFlagVal(rest, &i, name, inline, hasInline)
+			v, err := parseExpectedVersion(f.Value)
 			if err != nil {
 				return err
 			}
-			v, err := parseInt64Flag(name, raw)
-			if err != nil {
-				return err
-			}
-			expectedVersion = &v
-		default:
-			return exitcode.InvalidArg(fmt.Sprintf("upstream remove 未知选项或参数：%s", rest[i]))
+			expectedVersion = v
 		}
 	}
 
@@ -365,9 +580,20 @@ type probeEntry struct {
 }
 
 func (e *runtimeEnv) runUpstreamProbe(ctx context.Context, args []string) error {
-	probeAll, targetID, err := parseTargetOrAll(args, "upstream probe", "上游ID")
+	pos, flags, err := parseCommandArgs(args, nil, map[string]bool{"--all": true})
 	if err != nil {
 		return err
+	}
+	probeAll := len(flags) > 0
+	if len(pos) > 1 {
+		return exitcode.InvalidArg("upstream probe 最多指定一个上游 ID（或使用 --all）")
+	}
+	var targetID string
+	if len(pos) == 1 {
+		targetID = pos[0]
+	}
+	if probeAll && targetID != "" {
+		return exitcode.InvalidArg("upstream probe 中 <上游ID> 与 --all 互斥")
 	}
 	if !probeAll && targetID == "" {
 		return exitcode.InvalidArg("upstream probe 需要指定 <上游ID> 或 --all")

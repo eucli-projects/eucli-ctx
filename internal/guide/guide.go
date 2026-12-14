@@ -62,7 +62,7 @@ func Read(name string) (Topic, string, error) {
 			if err != nil {
 				return Topic{}, "", exitcode.InternalErr(fmt.Sprintf("读取内嵌指南 %q 失败", key), err)
 			}
-			return t, string(raw), nil
+			return t, cleanDocForCLI(string(raw)), nil
 		}
 	}
 	names := make([]string, 0, len(catalog))
@@ -85,8 +85,19 @@ func ReadAll() (string, error) {
 		if i > 0 {
 			b.WriteString("\n\n---\n\n")
 		}
-		b.WriteString(strings.TrimSpace(string(raw)))
+		b.WriteString(strings.TrimSpace(cleanDocForCLI(string(raw))))
 	}
 	b.WriteByte('\n')
 	return b.String(), nil
+}
+
+// cleanDocForCLI strips the repo-relative breadcrumb line meant for Markdown tree navigation.
+func cleanDocForCLI(raw string) string {
+	trimmed := strings.TrimLeft(raw, "\r\n")
+	if strings.HasPrefix(trimmed, "> 归属：") {
+		if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
+			return strings.TrimLeft(trimmed[idx+1:], "\r\n")
+		}
+	}
+	return raw
 }

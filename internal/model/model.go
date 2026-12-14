@@ -1,10 +1,14 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"eucli-ctx/internal/exitcode"
 )
@@ -34,6 +38,31 @@ var (
 	varNamePattern    = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$`)
 )
 
+// DecodeStrictJSON validates UTF-8, rejects top-level null, disallows unknown fields,
+// and rejects trailing non-whitespace tokens.
+func DecodeStrictJSON(raw []byte, dst any) error {
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("输入包含非法 UTF-8 字节序列")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("JSON 内容为空")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("JSON 顶层不能为 null")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("JSON 尾部存在多余数据")
+	}
+	return nil
+}
+
 // Config holds global CLI runtime settings persisted in config.json.
 type Config struct {
 	SchemaVersion    int    `json:"schemaVersion"`
@@ -59,6 +88,9 @@ func DefaultConfig() Config {
 }
 
 func (c Config) Validate() error {
+	if c.SchemaVersion != 0 && c.SchemaVersion != SchemaVersion {
+		return exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("不支持的配置 schemaVersion %d（期望 %d）", c.SchemaVersion, SchemaVersion), nil)
+	}
 	if c.ConnectTimeoutMs <= 0 {
 		return exitcode.Validation("connectTimeoutMs 必须大于 0")
 	}
@@ -123,10 +155,15 @@ func (u Upstream) Validate() error {
 		}
 		parsed, err := url.Parse(u.Endpoint)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return exitcode.Validation(fmt.Sprintf("http 上游 endpoint %q 非法：必须为完整的 http:// 或 https:// 地址", u.Endpoint))
+			return exitcode.Validation(fmt.Sprintf("http 上游 endpoint %q 非法：必须为完整的 http:// 或 https:// 地址", SanitizeURL(u.Endpoint)))
 		}
 		if strings.TrimSpace(u.Command) != "" || len(u.Args) > 0 || len(u.Env) > 0 || strings.TrimSpace(u.WorkDir) != "" {
 			return exitcode.Validation("http 上游不允许配置 exec 专属字段（command/args/env/workDir）")
+		}
+		for k, v := range u.Headers {
+			if err := validateHeaderKV(k, v); err != nil {
+				return err
+			}
 		}
 	case UpstreamKindExec:
 		if strings.TrimSpace(u.Command) == "" {
@@ -135,15 +172,71 @@ func (u Upstream) Validate() error {
 		if strings.TrimSpace(u.Endpoint) != "" || len(u.Headers) > 0 {
 			return exitcode.Validation("exec 上游不允许配置 http 专属字段（endpoint/headers）")
 		}
+		for k, v := range u.Env {
+			if strings.TrimSpace(k) == "" || strings.ContainsRune(k, '=') || strings.ContainsRune(k, 0) {
+				return exitcode.Validation(fmt.Sprintf("环境变量名 %q 非法", k))
+			}
+			if v == RedactedPlaceholder {
+				return exitcode.Validation(fmt.Sprintf("环境变量 %q 不能填入脱敏占位符 %s（请传入真实值或使用 `upstream patch` 仅改其他字段）", k, RedactedPlaceholder))
+			}
+		}
 	default:
 		return exitcode.Validation(fmt.Sprintf("不支持的上游类型 %q：仅支持 http 或 exec", u.Kind))
 	}
 	return nil
 }
 
-// RedactedCopy returns a copy of Upstream with sensitive headers and env values masked.
+func validateHeaderKV(k, v string) error {
+	trimmedKey := strings.TrimSpace(k)
+	if trimmedKey == "" {
+		return exitcode.Validation("请求头名称不能为空")
+	}
+	if strings.ContainsAny(trimmedKey, " \t\r\n:") || containsControlChar(trimmedKey) {
+		return exitcode.Validation(fmt.Sprintf("请求头名称 %q 包含非法字符", k))
+	}
+	if containsControlChar(v) {
+		return exitcode.Validation(fmt.Sprintf("请求头 %q 的值包含控制字符或换行（CRLF）", k))
+	}
+	if v == RedactedPlaceholder {
+		return exitcode.Validation(fmt.Sprintf("请求头 %q 不能填入脱敏占位符 %s（请传入真实值或使用 `upstream patch` 仅改其他字段）", k, RedactedPlaceholder))
+	}
+	return nil
+}
+
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 && b != '\t' {
+			return true
+		}
+		if b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeURL masks any password in URL userinfo so credentials never surface in logs or outputs.
+func SanitizeURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if parsed.User != nil {
+		if _, hasPass := parsed.User.Password(); hasPass {
+			parsed.User = url.UserPassword(parsed.User.Username(), RedactedPlaceholder)
+			return parsed.String()
+		}
+	}
+	return raw
+}
+
+// RedactedCopy returns a copy of Upstream with sensitive headers, env values, and endpoint credentials masked.
 func (u Upstream) RedactedCopy() Upstream {
 	cp := u
+	if cp.Endpoint != "" {
+		cp.Endpoint = SanitizeURL(cp.Endpoint)
+	}
 	if len(u.Headers) > 0 {
 		cp.Headers = make(map[string]string, len(u.Headers))
 		for k, v := range u.Headers {
@@ -175,19 +268,21 @@ func IsSensitiveKey(key string) bool {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	sensitiveTokens := []string{
 		"authorization",
+		"auth",
 		"token",
 		"secret",
 		"password",
 		"passwd",
+		"pass",
+		"pwd",
 		"credential",
 		"cookie",
-		"api-key",
-		"api_key",
-		"apikey",
-		"private-key",
-		"private_key",
-		"access-key",
-		"access_key",
+		"session",
+		"signature",
+		"bearer",
+		"oauth",
+		"jwt",
+		"private",
 		"key",
 	}
 	for _, tok := range sensitiveTokens {
@@ -234,6 +329,11 @@ func (p Preset) Validate() error {
 	if len(p.Includes) == 0 && len(p.Sources) == 0 {
 		return exitcode.Validation("预设至少需要包含一个 includes 引用或一个 sources 来源")
 	}
+	for _, t := range p.Tags {
+		if strings.TrimSpace(t) == "" {
+			return exitcode.Validation("预设标签不能为空字符串")
+		}
+	}
 	for _, inc := range p.Includes {
 		if err := ValidateIdentifier("引用预设", inc); err != nil {
 			return err
@@ -266,6 +366,23 @@ func (p Preset) Validate() error {
 		}
 	}
 	return nil
+}
+
+// DeduplicateStrings preserves order while removing empty/duplicate strings.
+func DeduplicateStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
 }
 
 // --- ECP v1 Protocol Wire Types ---
@@ -334,6 +451,33 @@ type ContextItem struct {
 	Content string         `json:"content"`
 	Version string         `json:"version,omitempty"`
 	Meta    map[string]any `json:"meta,omitempty"`
+}
+
+func (c *ContextItem) UnmarshalJSON(data []byte) error {
+	type rawContextItem struct {
+		ID      string         `json:"id,omitempty"`
+		Title   string         `json:"title,omitempty"`
+		Source  string         `json:"source,omitempty"`
+		Format  string         `json:"format,omitempty"`
+		Content *string        `json:"content"`
+		Version string         `json:"version,omitempty"`
+		Meta    map[string]any `json:"meta,omitempty"`
+	}
+	var raw rawContextItem
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Content == nil {
+		return fmt.Errorf("item 缺少必填字符串字段 content")
+	}
+	c.ID = raw.ID
+	c.Title = raw.Title
+	c.Source = raw.Source
+	c.Format = raw.Format
+	c.Content = *raw.Content
+	c.Version = raw.Version
+	c.Meta = raw.Meta
+	return nil
 }
 
 type FetchResponse struct {

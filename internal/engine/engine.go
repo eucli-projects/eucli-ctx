@@ -35,6 +35,7 @@ type ExecutionPlan struct {
 	Description     string                   `json:"description,omitempty"`
 	ResolvedPresets []string                 `json:"resolvedPresets"`
 	Vars            map[string]string        `json:"vars,omitempty"`
+	MissingVars     []string                 `json:"missingVars,omitempty"`
 	DeclaredVars    map[string]model.VarSpec `json:"declaredVars,omitempty"`
 	Steps           []PlannedStep            `json:"steps"`
 	upstreams       map[string]model.Upstream
@@ -55,7 +56,7 @@ type DeliveredItem struct {
 	Meta      map[string]any `json:"meta,omitempty"`
 }
 
-// Warning captures a non-fatal warning (explicit optional source failure or upstream warning).
+// Warning captures a non-fatal warning (explicit optional source failure, budget short-circuit, or upstream warning).
 type Warning struct {
 	Code     string `json:"code"`
 	Preset   string `json:"preset,omitempty"`
@@ -66,14 +67,16 @@ type Warning struct {
 
 // RunStats summarizes an execution.
 type RunStats struct {
-	StepCount    int   `json:"stepCount"`
-	ItemCount    int   `json:"itemCount"`
-	WarningCount int   `json:"warningCount"`
-	TotalChars   int   `json:"totalChars"`
-	DurationMs   int64 `json:"durationMs"`
-	MaxChars     int   `json:"maxChars,omitempty"`
-	Truncated    bool  `json:"truncated"`
-	DroppedItems int   `json:"droppedItems,omitempty"`
+	StepCount     int   `json:"stepCount"`
+	ExecutedSteps int   `json:"executedSteps"`
+	SkippedSteps  int   `json:"skippedSteps,omitempty"`
+	ItemCount     int   `json:"itemCount"`
+	WarningCount  int   `json:"warningCount"`
+	TotalChars    int   `json:"totalChars"`
+	DurationMs    int64 `json:"durationMs"`
+	MaxChars      int   `json:"maxChars,omitempty"`
+	Truncated     bool  `json:"truncated"`
+	DroppedItems  int   `json:"droppedItems,omitempty"`
 }
 
 // GetResult is the full structured result of `ectx get`.
@@ -83,7 +86,7 @@ type GetResult struct {
 	Preset          string          `json:"preset"`
 	ResolvedPresets []string        `json:"resolvedPresets"`
 	Items           []DeliveredItem `json:"items"`
-	Warnings        []Warning       `json:"warnings,omitempty"`
+	Warnings        []Warning       `json:"warnings"`
 	Stats           RunStats        `json:"stats"`
 }
 
@@ -112,7 +115,7 @@ func ResolvePlan(
 	}
 
 	resolvedPresetNames, declared := mergeDeclaredVars(ordered)
-	effectiveVars, err := resolveEffectiveVars(rootName, declared, opts)
+	effectiveVars, missingVars, err := resolveEffectiveVars(rootName, declared, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +133,7 @@ func ResolvePlan(
 		Description:     root.Description,
 		ResolvedPresets: resolvedPresetNames,
 		Vars:            effectiveVars,
+		MissingVars:     missingVars,
 		DeclaredVars:    declared,
 		Steps:           steps,
 		upstreams:       usedUpstreams,
@@ -200,9 +204,18 @@ func mergeDeclaredVars(ordered []model.Preset) ([]string, map[string]model.VarSp
 	return resolvedPresetNames, declared
 }
 
-func resolveEffectiveVars(rootName string, declared map[string]model.VarSpec, opts ResolveOptions) (map[string]string, error) {
+func resolveEffectiveVars(rootName string, declared map[string]model.VarSpec, opts ResolveOptions) (map[string]string, []string, error) {
 	effectiveVars := make(map[string]string)
-	for k, spec := range declared {
+	var missing []string
+
+	keys := make([]string, 0, len(declared))
+	for k := range declared {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		spec := declared[k]
 		if val, provided := opts.ProvidedVars[k]; provided {
 			effectiveVars[k] = val
 			continue
@@ -211,18 +224,21 @@ func resolveEffectiveVars(rootName string, declared map[string]model.VarSpec, op
 			effectiveVars[k] = *spec.Default
 			continue
 		}
-		if spec.Required && !opts.ValidateOnly {
-			return nil, exitcode.Validation(fmt.Sprintf("预设 %q 缺少必填变量 %q", rootName, k)).
-				WithDetail("missingVar", k)
+		if spec.Required {
+			if !opts.ValidateOnly {
+				return nil, nil, exitcode.Validation(fmt.Sprintf("预设 %q 缺少必填变量 %q", rootName, k)).
+					WithDetail("missingVar", k)
+			}
+			missing = append(missing, k)
 		}
 	}
 	for k, v := range opts.ProvidedVars {
 		if err := model.ValidateVarName(k); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		effectiveVars[k] = v
 	}
-	return effectiveVars, nil
+	return effectiveVars, missing, nil
 }
 
 func buildPlannedSteps(
@@ -279,8 +295,8 @@ func resolveSourceStep(
 		if err := checkPlaceholdersString(src.Title, declared, opts.ProvidedVars, p.Name, sourceID); err != nil {
 			return PlannedStep{}, model.Upstream{}, err
 		}
-		renderedParams = cloneMap(src.Params)
-		renderedTitle = src.Title
+		renderedParams = interpolateMapBestEffort(src.Params, effectiveVars)
+		renderedTitle = interpolateStringBestEffort(src.Title, effectiveVars)
 	} else {
 		var err error
 		renderedParams, err = interpolateMap(src.Params, effectiveVars, p.Name, sourceID)
@@ -308,7 +324,7 @@ func resolveSourceStep(
 
 // RunOptions holds runtime overrides for Execute.
 type RunOptions struct {
-	MaxChars       int
+	MaxChars       *int
 	FetchTimeoutMs int
 }
 
@@ -318,15 +334,30 @@ func Execute(ctx context.Context, plan *ExecutionPlan, client *protocol.Client, 
 	reqID := protocol.NewRequestID()
 
 	maxChars := client.Config.DefaultMaxChars
-	if opts.MaxChars > 0 {
-		maxChars = opts.MaxChars
+	if opts.MaxChars != nil {
+		maxChars = *opts.MaxChars
 	}
 
 	items := make([]DeliveredItem, 0)
 	warnings := make([]Warning, 0)
 	usedChars := 0
+	executedSteps := 0
+	skippedSteps := 0
 
-	for _, step := range plan.Steps {
+	for idx, step := range plan.Steps {
+		if maxChars > 0 && usedChars >= maxChars {
+			skippedSteps = len(plan.Steps) - idx
+			warnings = append(warnings, Warning{
+				Code:     "BUDGET_SHORT_CIRCUIT",
+				Preset:   plan.Preset,
+				SourceID: step.SourceID,
+				Upstream: step.Upstream,
+				Message:  fmt.Sprintf("字符预算 %d 已耗尽，已短路跳过后续 %d 个来源拉取", maxChars, skippedSteps),
+			})
+			break
+		}
+
+		executedSteps++
 		u := plan.upstreams[step.Upstream]
 		timeoutOverride := step.TimeoutMs
 		if opts.FetchTimeoutMs > 0 {
@@ -335,12 +366,7 @@ func Execute(ctx context.Context, plan *ExecutionPlan, client *protocol.Client, 
 
 		remainingBudget := 0
 		if maxChars > 0 {
-			rem := maxChars - usedChars
-			if rem <= 0 {
-				// Already reached budget; skip subsequent fetches cleanly? No—still respect explicit truncation reporting below.
-				rem = 1
-			}
-			remainingBudget = rem
+			remainingBudget = maxChars - usedChars
 		}
 
 		resp, err := client.Fetch(ctx, reqID, u, model.FetchRequest{
@@ -363,7 +389,7 @@ func Execute(ctx context.Context, plan *ExecutionPlan, client *protocol.Client, 
 				Preset:   step.FromPreset,
 				SourceID: step.SourceID,
 				Upstream: step.Upstream,
-				Message:  fmt.Sprintf("可选来源已降级跳过：%s", appErr.Message),
+				Message:  fmt.Sprintf("可选来源已降级跳过：%s", collapseWhitespace(appErr.Message)),
 			})
 			continue
 		}
@@ -378,7 +404,7 @@ func Execute(ctx context.Context, plan *ExecutionPlan, client *protocol.Client, 
 				Preset:   step.FromPreset,
 				SourceID: step.SourceID,
 				Upstream: step.Upstream,
-				Message:  w,
+				Message:  collapseWhitespace(w),
 			})
 		}
 
@@ -407,7 +433,6 @@ func Execute(ctx context.Context, plan *ExecutionPlan, client *protocol.Client, 
 		}
 	}
 
-	// Enforce deterministic rune budget across collected items.
 	finalItems, totalChars, truncated, dropped := applyCharBudget(items, maxChars)
 	if truncated {
 		warnings = append(warnings, Warning{
@@ -425,16 +450,22 @@ func Execute(ctx context.Context, plan *ExecutionPlan, client *protocol.Client, 
 		Items:           finalItems,
 		Warnings:        warnings,
 		Stats: RunStats{
-			StepCount:    len(plan.Steps),
-			ItemCount:    len(finalItems),
-			WarningCount: len(warnings),
-			TotalChars:   totalChars,
-			DurationMs:   time.Since(started).Milliseconds(),
-			MaxChars:     maxChars,
-			Truncated:    truncated,
-			DroppedItems: dropped,
+			StepCount:     len(plan.Steps),
+			ExecutedSteps: executedSteps,
+			SkippedSteps:  skippedSteps,
+			ItemCount:     len(finalItems),
+			WarningCount:  len(warnings),
+			TotalChars:    totalChars,
+			DurationMs:    time.Since(started).Milliseconds(),
+			MaxChars:      maxChars,
+			Truncated:     truncated || skippedSteps > 0,
+			DroppedItems:  dropped,
 		},
 	}, nil
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func applyCharBudget(items []DeliveredItem, maxChars int) ([]DeliveredItem, int, bool, int) {
@@ -544,6 +575,51 @@ func checkPlaceholdersString(s string, declared map[string]model.VarSpec, provid
 	return nil
 }
 
+func interpolateMapBestEffort(m map[string]any, vars map[string]string) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = interpolateValueBestEffort(v, vars)
+	}
+	return out
+}
+
+func interpolateValueBestEffort(v any, vars map[string]string) any {
+	switch tv := v.(type) {
+	case string:
+		return interpolateStringBestEffort(tv, vars)
+	case map[string]any:
+		return interpolateMapBestEffort(tv, vars)
+	case []any:
+		out := make([]any, len(tv))
+		for i, elem := range tv {
+			out[i] = interpolateValueBestEffort(elem, vars)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func interpolateStringBestEffort(s string, vars map[string]string) string {
+	if !strings.Contains(s, "{{") {
+		return s
+	}
+	return placeholderPattern.ReplaceAllStringFunc(s, func(token string) string {
+		sub := placeholderPattern.FindStringSubmatch(token)
+		if len(sub) < 2 {
+			return token
+		}
+		name := strings.TrimSpace(sub[1])
+		if val, ok := vars[name]; ok {
+			return val
+		}
+		return token
+	})
+}
+
 func interpolateMap(m map[string]any, vars map[string]string, preset, sourceID string) (map[string]any, error) {
 	if m == nil {
 		return map[string]any{}, nil
@@ -612,30 +688,4 @@ func interpolateString(s string, vars map[string]string, preset, sourceID string
 		return "", firstErr
 	}
 	return result, nil
-}
-
-func cloneMap(m map[string]any) map[string]any {
-	if m == nil {
-		return map[string]any{}
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = cloneValue(v)
-	}
-	return out
-}
-
-func cloneValue(v any) any {
-	switch tv := v.(type) {
-	case map[string]any:
-		return cloneMap(tv)
-	case []any:
-		out := make([]any, len(tv))
-		for i, elem := range tv {
-			out[i] = cloneValue(elem)
-		}
-		return out
-	default:
-		return v
-	}
 }
