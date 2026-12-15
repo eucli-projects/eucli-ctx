@@ -5,129 +5,93 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
-	"eucli-ctx/internal/engine"
+	"eucli-ctx/internal/graph"
 	"eucli-ctx/internal/model"
+	"eucli-ctx/internal/placeholder"
 )
 
-func TestPropertyPresetDAGAndCycleInvariants(t *testing.T) {
-	const fixedSeed = int64(20261214)
-	rng := rand.New(rand.NewSource(fixedSeed))
-
-	upstreams := map[string]model.Upstream{
-		"kb": {ID: "kb", Kind: model.UpstreamKindHTTP, Endpoint: "http://127.0.0.1:18420"},
-	}
-
-	for trial := 0; trial < 120; trial++ {
-		n := 2 + rng.Intn(8)
+func TestPropertyRandomDAGsAcyclicAndBackEdgesAlwaysCaught(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261216))
+	for trial := 0; trial < 40; trial++ {
+		n := 5 + rng.Intn(20)
 		presets := make(map[string]model.Preset, n)
+		// Edges strictly go from lower index i -> higher index j (guaranteed DAG).
 		for i := 0; i < n; i++ {
-			name := fmt.Sprintf("p%d", i)
-			var includes []string
-			for j := 0; j < i; j++ {
-				if rng.Intn(3) == 0 {
-					includes = append(includes, fmt.Sprintf("p%d", j))
+			id := fmt.Sprintf("n%02d", i)
+			var refs []string
+			for j := i + 1; j < n; j++ {
+				if rng.Intn(4) == 0 {
+					refs = append(refs, fmt.Sprintf("{{n%02d}}", j))
 				}
 			}
-			presets[name] = model.Preset{
-				Name:     name,
-				Includes: includes,
-				Sources: []model.SourceSpec{{
-					ID:       fmt.Sprintf("s%d", i),
-					Upstream: "kb",
-					Params:   map[string]any{"idx": i},
-				}},
+			presets[id] = model.Preset{
+				SchemaVersion: model.SchemaVersion,
+				ID:            id,
+				Kind:          model.KindText,
+				Content:       strings.Join(refs, " "),
+				Version:       1,
 			}
 		}
-
-		root := fmt.Sprintf("p%d", n-1)
-		planA, err := engine.ResolvePlan(presets, upstreams, root, engine.ResolveOptions{})
+		g, err := graph.Build(presets)
 		if err != nil {
-			t.Fatalf("trial %d acyclic graph failed: %v", trial, err)
+			t.Fatalf("trial %d Build failed: %v", trial, err)
 		}
-		planB, err := engine.ResolvePlan(presets, upstreams, root, engine.ResolveOptions{})
-		if err != nil {
-			t.Fatalf("trial %d second resolve failed: %v", trial, err)
+		if cyc, ok := g.DetectAnyCycle(); ok {
+			t.Fatalf("trial %d DAG falsely flagged as cycle: %v", trial, cyc)
 		}
-
-		// Invariant 1: deterministic expansion order & zero duplicate presets.
-		if strings.Join(planA.ResolvedPresets, ",") != strings.Join(planB.ResolvedPresets, ",") {
-			t.Fatalf("trial %d non-deterministic expansion: %v vs %v", trial, planA.ResolvedPresets, planB.ResolvedPresets)
-		}
-		seen := make(map[string]bool, len(planA.ResolvedPresets))
-		for _, pName := range planA.ResolvedPresets {
-			if seen[pName] {
-				t.Fatalf("trial %d duplicate preset %q in %v", trial, pName, planA.ResolvedPresets)
+		// Transpose invariant: if b in DirectDeps(a), then a in DirectCallers(b).
+		for i := 0; i < n; i++ {
+			a := fmt.Sprintf("n%02d", i)
+			deps, err := g.DirectDeps(a)
+			if err != nil {
+				t.Fatalf("DirectDeps(%s): %v", a, err)
 			}
-			seen[pName] = true
+			for _, b := range deps {
+				callers, err := g.DirectCallers(b)
+				if err != nil {
+					t.Fatalf("DirectCallers(%s): %v", b, err)
+				}
+				found := false
+				for _, c := range callers {
+					if c == a {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("transpose invariant broken: %s -> %s not in DirectCallers(%s)=%v", a, b, b, callers)
+				}
+			}
 		}
-
-		// Invariant 2: injecting a back-edge from p0 -> root (when p0 is reachable) MUST trigger cycle detection.
-		if seen["p0"] && root != "p0" {
-			p0 := presets["p0"]
-			p0.Includes = append(p0.Includes, root)
-			presets["p0"] = p0
-			if _, cycErr := engine.ResolvePlan(presets, upstreams, root, engine.ResolveOptions{}); cycErr == nil {
-				t.Fatalf("trial %d injected cycle was not detected", trial)
+		// Any back-edge along an existing reachable path MUST be rejected by CheckCandidate.
+		for i := 0; i < n; i++ {
+			a := fmt.Sprintf("n%02d", i)
+			deps, _ := g.DirectDeps(a)
+			for _, b := range deps {
+				if err := g.CheckCandidate(b, []string{a}); err == nil {
+					t.Fatalf("trial %d CheckCandidate failed to catch back-edge %s -> %s", trial, b, a)
+				}
 			}
 		}
 	}
 }
 
-func TestPropertyRedactionNeverLeaksSensitiveValues(t *testing.T) {
-	const fixedSeed = int64(20261214)
-	rng := rand.New(rand.NewSource(fixedSeed))
-
-	sensitiveKeys := []string{
-		"Authorization", "X-API-Key", "X-Access-Token", "Private_Secret",
-		"Session-Cookie", "DB_PASSWORD", "ClientCredential",
-	}
-	for i := 0; i < 100; i++ {
-		secret := fmt.Sprintf("synth-val-%d-%d", i, rng.Int63())
-		key := sensitiveKeys[i%len(sensitiveKeys)]
-		u := model.Upstream{
-			ID:       "u1",
-			Kind:     model.UpstreamKindHTTP,
-			Endpoint: "http://127.0.0.1:9999",
-			Headers:  map[string]string{key: secret, "X-Plain": "visible"},
-			Env:      map[string]string{key: secret, "PLAIN_ENV": "visible"},
-		}
-		safe := u.RedactedCopy()
-		if safe.Headers[key] != model.RedactedPlaceholder || strings.Contains(safe.Headers[key], secret) {
-			t.Fatalf("header %q leaked value %q", key, safe.Headers[key])
-		}
-		if safe.Env[key] != model.RedactedPlaceholder || strings.Contains(safe.Env[key], secret) {
-			t.Fatalf("env %q leaked value %q", key, safe.Env[key])
-		}
-		if safe.Headers["X-Plain"] != "visible" || safe.Env["PLAIN_ENV"] != "visible" {
-			t.Fatalf("non-sensitive keys altered: %+v", safe)
-		}
-	}
-}
-
-func FuzzIdentifierAndVarValidation(f *testing.F) {
-	seeds := []string{"", "a", "dev-init", "123_abc.def", "../bad", "含中文", "a b", strings.Repeat("x", 80)}
-	for _, s := range seeds {
-		f.Add(s)
-	}
+func FuzzPlaceholderParse(f *testing.F) {
+	f.Add("plain text")
+	f.Add("{{alpha}} and \\{{beta}}")
+	f.Add("{{unclosed")
+	f.Add("{{}}")
+	f.Add("E:\\dev\\tools\\{{a_1.b-2}}")
 	f.Fuzz(func(t *testing.T, input string) {
-		if !utf8.ValidString(input) {
+		parsed, err := placeholder.Parse(input)
+		if err != nil {
 			return
 		}
-		errID := model.ValidateIdentifier("test", input)
-		if errID == nil {
-			if len(input) == 0 || len(input) > 64 {
-				t.Fatalf("accepted out-of-range identifier len=%d", len(input))
-			}
-			if strings.ContainsAny(input, "/\\ \t\n") {
-				t.Fatalf("accepted unsafe identifier %q", input)
-			}
-		}
-		errVar := model.ValidateVarName(input)
-		if errVar == nil {
-			if len(input) == 0 || len(input) > 64 {
-				t.Fatalf("accepted out-of-range var len=%d", len(input))
+		// Every extracted ref must be a valid preset ID.
+		for _, ref := range parsed.Refs {
+			if err := model.ValidateID(ref); err != nil {
+				t.Fatalf("Parse returned invalid ref %q: %v", ref, err)
 			}
 		}
 	})

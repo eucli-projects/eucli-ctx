@@ -1,189 +1,124 @@
-package engine
+package engine_test
 
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"eucli-ctx/internal/engine"
 	"eucli-ctx/internal/exitcode"
 	"eucli-ctx/internal/model"
-	"eucli-ctx/internal/protocol"
+	"eucli-ctx/internal/runner"
+	"eucli-ctx/internal/store"
 )
 
-func strPtr(s string) *string { return &s }
-func intPtr(i int) *int       { return &i }
+type mockExecutor struct {
+	calls   atomic.Int32
+	outputs map[string]string
+}
 
-func TestResolvePlanDiamondDedupCycleAndVars(t *testing.T) {
-	upstreams := map[string]model.Upstream{
-		"kb": {ID: "kb", Kind: model.UpstreamKindHTTP, Endpoint: "http://127.0.0.1:9999"},
-	}
-	presets := map[string]model.Preset{
-		"base": {
-			Name: "base",
-			Vars: map[string]model.VarSpec{
-				"repo": {Required: false, Default: strPtr("default-repo")},
-			},
-			Sources: []model.SourceSpec{
-				{ID: "b1", Upstream: "kb", Params: map[string]any{"repo": "{{repo}}"}},
-			},
-		},
-		"left": {
-			Name:     "left",
-			Includes: []string{"base"},
-			Sources: []model.SourceSpec{
-				{ID: "l1", Upstream: "kb", Params: map[string]any{"tag": "left"}},
-			},
-		},
-		"right": {
-			Name:     "right",
-			Includes: []string{"base"},
-			Vars: map[string]model.VarSpec{
-				"topic": {Required: true},
-			},
-			Sources: []model.SourceSpec{
-				{ID: "r1", Upstream: "kb", Params: map[string]any{"topic": "{{topic}}"}},
-			},
-		},
-		"top": {
-			Name:     "top",
-			Includes: []string{"left", "right"},
-			Sources: []model.SourceSpec{
-				{ID: "t1", Upstream: "kb", Params: map[string]any{"final": true}},
-			},
-		},
-		"cycA": {Name: "cycA", Includes: []string{"cycB"}},
-		"cycB": {Name: "cycB", Includes: []string{"cycA"}},
-		"typo": {
-			Name: "typo",
-			Sources: []model.SourceSpec{
-				{ID: "x1", Upstream: "kb", Params: map[string]any{"k": "{{unknown_var}}"}},
-			},
+func (m *mockExecutor) Run(_ context.Context, preset model.Preset, _ runner.Options) (runner.Result, error) {
+	m.calls.Add(1)
+	out := m.outputs[preset.ID]
+	return runner.Result{Stdout: out, ExitCode: 0, DurationMs: 1}, nil
+}
+
+func TestEngineNestedDiamondMemoizationAndLiteralCmdOutput(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	// Command stdout deliberately contains {{nonexistent}} and {{root}} to verify zero re-parsing!
+	mock := &mockExecutor{
+		outputs: map[string]string{
+			"cmd-shared": "RAW_OUT {{nonexistent}} {{root}}",
 		},
 	}
 
-	// Missing required var fails on run resolution.
-	_, err := ResolvePlan(presets, upstreams, "top", ResolveOptions{})
-	if exitcode.FromError(err).ExitCode != exitcode.InvalidArgument {
-		t.Fatalf("expected missing required var error, got %v", err)
+	mustSave := func(p model.Preset) {
+		t.Helper()
+		if _, err := st.SavePreset(p, store.WriteOptions{}); err != nil {
+			t.Fatalf("SavePreset(%s) failed: %v", p.ID, err)
+		}
 	}
 
-	// Providing required var produces deduplicated deterministic order: base -> left -> right -> top.
-	plan, err := ResolvePlan(presets, upstreams, "top", ResolveOptions{
-		ProvidedVars: map[string]string{"topic": "testing", "repo": "custom-repo"},
-	})
+	mustSave(model.Preset{ID: "cmd-shared", Kind: model.KindCommand, Command: "mock"})
+	mustSave(model.Preset{ID: "mid-b", Kind: model.KindText, Content: "[B:{{cmd-shared}}]"})
+	mustSave(model.Preset{ID: "mid-c", Kind: model.KindText, Content: "[C:{{cmd-shared}}]"})
+	mustSave(model.Preset{ID: "root", Kind: model.KindText, Content: `Escaped:\{{root}} | {{mid-b}} + {{mid-c}}`})
+
+	eng := engine.New(st, mock)
+	res, err := eng.Get(context.Background(), "root", engine.GetOptions{})
 	if err != nil {
-		t.Fatalf("resolve top failed: %v", err)
+		t.Fatalf("engine.Get failed: %v", err)
 	}
-	wantPresets := "base,left,right,top"
-	if got := strings.Join(plan.ResolvedPresets, ","); got != wantPresets {
-		t.Fatalf("unexpected resolved order: got %q want %q", got, wantPresets)
+	want := "Escaped:{{root}} | [B:RAW_OUT {{nonexistent}} {{root}}] + [C:RAW_OUT {{nonexistent}} {{root}}]"
+	if res.Content != want {
+		t.Fatalf("content = %q, want %q", res.Content, want)
 	}
-	if len(plan.Steps) != 4 {
-		t.Fatalf("expected 4 steps after diamond dedup, got %d", len(plan.Steps))
-	}
-	if plan.Steps[0].Params["repo"] != "custom-repo" {
-		t.Fatalf("expected interpolated repo=custom-repo, got %v", plan.Steps[0].Params["repo"])
-	}
-	if plan.Steps[2].Params["topic"] != "testing" {
-		t.Fatalf("expected interpolated topic=testing, got %v", plan.Steps[2].Params["topic"])
-	}
-
-	// Cycle detection fails cleanly.
-	_, err = ResolvePlan(presets, upstreams, "cycA", ResolveOptions{ValidateOnly: true})
-	if err == nil || !strings.Contains(err.Error(), "循环引用") {
-		t.Fatalf("expected cycle error, got %v", err)
-	}
-
-	// Undeclared placeholder caught offline in ValidateOnly mode.
-	_, err = ResolvePlan(presets, upstreams, "typo", ResolveOptions{ValidateOnly: true})
-	if err == nil || !strings.Contains(err.Error(), "unknown_var") {
-		t.Fatalf("expected undeclared variable error, got %v", err)
+	if mock.calls.Load() != 1 {
+		t.Fatalf("diamond command executed %d times, want 1 (per-run memoization)", mock.calls.Load())
 	}
 }
 
-func TestExecuteOptionalDegradeRequiredAbortAndUnicodeBudget(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req model.FetchRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		w.Header().Set("Content-Type", "application/json")
-		key, _ := req.Params["key"].(string)
-		switch key {
-		case "fail":
-			_ = json.NewEncoder(w).Encode(model.FetchResponse{
-				ProtocolVersion: 1,
-				OK:              false,
-				Error:           &model.ProtocolError{Code: "DOWN", Message: "service unavailable"},
-			})
-		case "cn1":
-			_ = json.NewEncoder(w).Encode(model.FetchResponse{
-				ProtocolVersion: 1,
-				OK:              true,
-				Items:           []model.ContextItem{{ID: "i1", Title: "第一篇", Content: "甲乙丙丁戊"}},
-			})
-		case "cn2":
-			_ = json.NewEncoder(w).Encode(model.FetchResponse{
-				ProtocolVersion: 1,
-				OK:              true,
-				Items:           []model.ContextItem{{ID: "i2", Title: "第二篇", Content: "己庚辛壬癸"}},
-			})
-		}
-	}))
-	defer srv.Close()
+func TestEngineCorruptedDiskCycleFailsFastBeforeAnyCommandRuns(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+	mock := &mockExecutor{outputs: map[string]string{"side-effect-cmd": "RAN"}}
 
-	upstreams := map[string]model.Upstream{
-		"kb": {ID: "kb", Kind: model.UpstreamKindHTTP, Endpoint: srv.URL},
-	}
-	presets := map[string]model.Preset{
-		"opt-ok": {
-			Name: "opt-ok",
-			Sources: []model.SourceSpec{
-				{ID: "s1", Upstream: "kb", Params: map[string]any{"key": "cn1"}},
-				{ID: "s2", Upstream: "kb", Params: map[string]any{"key": "fail"}, Optional: true},
-				{ID: "s3", Upstream: "kb", Params: map[string]any{"key": "cn2"}},
-			},
-		},
-		"req-fail": {
-			Name: "req-fail",
-			Sources: []model.SourceSpec{
-				{ID: "s1", Upstream: "kb", Params: map[string]any{"key": "cn1"}},
-				{ID: "s2", Upstream: "kb", Params: map[string]any{"key": "fail"}, Optional: false},
-			},
-		},
-	}
+	_, _ = st.SavePreset(model.Preset{ID: "side-effect-cmd", Kind: model.KindCommand, Command: "mock"}, store.WriteOptions{})
+	_, _ = st.SavePreset(model.Preset{ID: "node-b", Kind: model.KindText, Content: "safe"}, store.WriteOptions{})
+	_, _ = st.SavePreset(model.Preset{ID: "node-a", Kind: model.KindText, Content: "{{side-effect-cmd}}\n{{node-b}}"}, store.WriteOptions{})
 
-	client := protocol.NewClient(model.DefaultConfig())
-
-	// Required source failure aborts whole execution.
-	planFail, err := ResolvePlan(presets, upstreams, "req-fail", ResolveOptions{})
+	// Simulate manual on-disk tampering introducing a cycle: node-b -> node-a.
+	corruptPath := filepath.Join(dir, "presets", "node-b.json")
+	raw, err := os.ReadFile(corruptPath)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read node-b.json failed: %v", err)
 	}
-	if _, err := Execute(context.Background(), planFail, client, RunOptions{}); exitcode.FromError(err).ExitCode != exitcode.UpstreamFailed {
-		t.Fatalf("expected required source failure exit 4, got %v", err)
+	var p model.Preset
+	_ = json.Unmarshal(raw, &p)
+	p.Content = "{{node-a}}"
+	tampered, _ := json.MarshalIndent(p, "", "  ")
+	if err := os.WriteFile(corruptPath, tampered, 0o644); err != nil {
+		t.Fatalf("tamper node-b.json failed: %v", err)
 	}
 
-	// Optional source degrades with warning + rune-safe maxChars truncation (7 runes -> 5 from cn1 + 2 from cn2).
-	planOpt, err := ResolvePlan(presets, upstreams, "opt-ok", ResolveOptions{})
+	eng := engine.New(st, mock)
+	_, err = eng.Get(context.Background(), "node-a", engine.GetOptions{})
+	if err == nil {
+		t.Fatalf("expected CYCLE_DETECTED on corrupted disk cycle")
+	}
+	if appErr := exitcode.FromError(err); appErr.Code != "CYCLE_DETECTED" || appErr.ExitCode != exitcode.Conflict {
+		t.Fatalf("got code=%s exit=%d, want CYCLE_DETECTED exit=%d", appErr.Code, appErr.ExitCode, exitcode.Conflict)
+	}
+	if mock.calls.Load() != 0 {
+		t.Fatalf("pre-flight MUST refuse to run any command on cycle, but executed %d commands", mock.calls.Load())
+	}
+}
+
+func TestEngineDryRunAndMaxTotalChars(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+	mock := &mockExecutor{outputs: map[string]string{"cmd1": strings.Repeat("X", 200)}}
+
+	_, _ = st.SavePreset(model.Preset{ID: "cmd1", Kind: model.KindCommand, Command: "mock"}, store.WriteOptions{})
+	_, _ = st.SavePreset(model.Preset{ID: "top", Kind: model.KindText, Content: "Head {{cmd1}}"}, store.WriteOptions{})
+
+	eng := engine.New(st, mock)
+	planRes, err := eng.Get(context.Background(), "top", engine.GetOptions{DryRun: true})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("DryRun failed: %v", err)
 	}
-	res, err := Execute(context.Background(), planOpt, client, RunOptions{MaxChars: intPtr(7)})
-	if err != nil {
-		t.Fatalf("optional degrade execution failed: %v", err)
+	if !planRes.DryRun || mock.calls.Load() != 0 {
+		t.Fatalf("DryRun executed commands or did not mark dryRun: %+v calls=%d", planRes, mock.calls.Load())
 	}
-	if len(res.Items) != 2 {
-		t.Fatalf("expected 2 items, got %d", len(res.Items))
-	}
-	if res.Items[0].Content != "甲乙丙丁戊" || res.Items[1].Content != "己庚" || !res.Items[1].Truncated {
-		t.Fatalf("unexpected rune truncation result: %+v", res.Items)
-	}
-	if !res.Stats.Truncated || res.Stats.TotalChars != 7 {
-		t.Fatalf("unexpected stats: %+v", res.Stats)
-	}
-	if len(res.Warnings) != 2 {
-		t.Fatalf("expected 2 warnings (optional degrade + truncation), got %+v", res.Warnings)
+
+	_, err = eng.Get(context.Background(), "top", engine.GetOptions{MaxTotalChars: 50})
+	if err == nil || exitcode.FromError(err).Code != "OUTPUT_TOO_LARGE" {
+		t.Fatalf("expected OUTPUT_TOO_LARGE, got %v", err)
 	}
 }

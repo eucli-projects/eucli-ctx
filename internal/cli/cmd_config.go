@@ -2,211 +2,144 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 
+	"eucli-ctx/internal/datadir"
 	"eucli-ctx/internal/exitcode"
 	"eucli-ctx/internal/model"
+	"eucli-ctx/internal/store"
 )
 
-func (e *runtimeEnv) runConfig(args []string) error {
-	if len(args) == 0 {
-		return exitcode.InvalidArg("config 需要子命令：show / set / reset（运行 `ectx help config` 查看用法）")
+func (a *appContext) cmdConfig(args []string) error {
+	sub := "show"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.ToLower(args[0])
+		rest = args[1:]
 	}
-	switch args[0] {
+
+	st, resolved, err := a.openStore()
+	if err != nil {
+		return err
+	}
+
+	switch sub {
 	case "show":
-		return e.runConfigShow(args[1:])
+		return a.cmdConfigShow(st, resolved, rest)
 	case "set":
-		return e.runConfigSet(args[1:])
+		return a.cmdConfigSet(st, rest)
 	case "reset":
-		return e.runConfigReset(args[1:])
+		return a.cmdConfigReset(st, rest)
 	default:
-		return exitcode.InvalidArg(fmt.Sprintf("未知 config 子命令 %q（可用：show / set / reset）", args[0]))
+		return exitcode.InvalidArg(fmt.Sprintf("config 未知子命令 %q（支持 show / set / reset）", sub))
 	}
 }
 
-func (e *runtimeEnv) runConfigShow(args []string) error {
-	if len(args) > 0 {
-		return exitcode.InvalidArg(fmt.Sprintf("config show 不接受多余参数：%v", args))
-	}
-	st, err := e.openStore()
-	if err != nil {
-		return err
+func (a *appContext) cmdConfigShow(st *store.Store, resolved datadir.Resolved, rest []string) error {
+	if len(rest) > 0 {
+		return exitcode.InvalidArg(fmt.Sprintf("config show 不支持参数 %q", rest[0]))
 	}
 	cfg, err := st.LoadConfig()
 	if err != nil {
 		return err
 	}
-	if e.globals.jsonOutput {
-		return e.emitJSON("config show", map[string]any{"config": cfg, "dataDir": st.Dir})
+	if a.jsonMode {
+		return a.writeJSON(map[string]any{"dataDir": resolved, "config": cfg})
 	}
-	e.outf("数据目录：%s（来源：%s）\n", st.Dir.Path, st.Dir.Source)
-	if st.Dir.IsOverride {
-		e.outln("提示：当前使用显式覆盖的数据目录，而非默认便携目录。")
-	}
-	e.outf("版本：%d\n", cfg.Version)
-	e.outf("connectTimeoutMs：%d\n", cfg.ConnectTimeoutMs)
-	e.outf("probeTimeoutMs：%d\n", cfg.ProbeTimeoutMs)
-	e.outf("fetchTimeoutMs：%d\n", cfg.FetchTimeoutMs)
-	e.outf("maxResponseBytes：%d\n", cfg.MaxResponseBytes)
-	e.outf("defaultMaxChars：%d\n", cfg.DefaultMaxChars)
+	_, _ = fmt.Fprintf(a.stdout, "数据目录:          %s（来源：%s）\n", resolved.Path, resolved.Source)
+	_, _ = fmt.Fprintf(a.stdout, "默认超时(ms):      %d\n", cfg.DefaultTimeoutMs)
+	_, _ = fmt.Fprintf(a.stdout, "单命令输出上限(B): %d\n", cfg.MaxOutputBytes)
+	_, _ = fmt.Fprintf(a.stdout, "聚合总字符上限:    %d（0=不限）\n", cfg.MaxTotalChars)
+	_, _ = fmt.Fprintf(a.stdout, "最大嵌套深度:      %d（0=不限，循环始终禁止）\n", cfg.MaxNestingDepth)
 	return nil
 }
 
-type configSetOpts struct {
-	changed         bool
-	expectedVersion *int64
-	dryRun          bool
-}
-
-func parseConfigSetFlags(args []string, cfg *model.Config) (configSetOpts, error) {
-	var opts configSetOpts
-	pos, flags, err := parseCommandArgs(
-		args,
-		map[string]bool{
-			"--connect-timeout-ms": true,
-			"--probe-timeout-ms":   true,
-			"--fetch-timeout-ms":   true,
-			"--max-response-bytes": true,
-			"--default-max-chars":  true,
-			"--expected-version":   true,
-		},
-		map[string]bool{"--dry-run": true},
-	)
-	if err != nil {
-		return opts, err
-	}
-	if len(pos) > 0 {
-		return opts, exitcode.InvalidArg(fmt.Sprintf("config set 不接受位置参数：%v", pos))
-	}
-	for _, f := range flags {
-		if err := applyParsedConfigFlag(f, cfg, &opts); err != nil {
-			return opts, err
-		}
-	}
-	return opts, nil
-}
-
-func applyParsedConfigFlag(f parsedFlag, cfg *model.Config, opts *configSetOpts) error {
-	switch f.Name {
-	case "--dry-run":
-		opts.dryRun = true
-	case "--connect-timeout-ms", "--probe-timeout-ms", "--fetch-timeout-ms", "--default-max-chars":
-		v, err := parseIntFlag(f.Name, f.Value)
-		if err != nil {
-			return err
-		}
-		assignConfigInt(f.Name, v, cfg)
-		opts.changed = true
-	case "--max-response-bytes":
-		v, err := parseInt64Flag(f.Name, f.Value)
-		if err != nil {
-			return err
-		}
-		cfg.MaxResponseBytes = v
-		opts.changed = true
-	case "--expected-version":
-		v, err := parseExpectedVersion(f.Value)
-		if err != nil {
-			return err
-		}
-		opts.expectedVersion = v
-	}
-	return nil
-}
-
-func assignConfigInt(flagName string, v int, cfg *model.Config) {
-	switch flagName {
-	case "--connect-timeout-ms":
-		cfg.ConnectTimeoutMs = v
-	case "--probe-timeout-ms":
-		cfg.ProbeTimeoutMs = v
-	case "--fetch-timeout-ms":
-		cfg.FetchTimeoutMs = v
-	case "--default-max-chars":
-		cfg.DefaultMaxChars = v
-	}
-}
-
-func (e *runtimeEnv) runConfigSet(args []string) error {
-	st, err := e.openStore()
-	if err != nil {
-		return err
-	}
+func (a *appContext) cmdConfigSet(st *store.Store, rest []string) error {
 	cfg, err := st.LoadConfig()
 	if err != nil {
 		return err
 	}
-	opts, err := parseConfigSetFlags(args, &cfg)
+	changed, dryRun, err := parseConfigSetArgs(rest, &cfg)
 	if err != nil {
 		return err
 	}
-	if !opts.changed {
-		return exitcode.InvalidArg("config set 至少需要指定一个待修改的配置项")
+	if !changed {
+		return exitcode.InvalidArg("config set 未指定任何配置项")
 	}
-
-	saved, err := st.SaveConfig(cfg, opts.expectedVersion, opts.dryRun)
+	saved, err := st.SaveConfig(cfg, dryRun)
 	if err != nil {
 		return err
 	}
-	if e.globals.jsonOutput {
-		return e.emitJSON("config set", map[string]any{"dryRun": opts.dryRun, "config": saved})
-	}
-	if opts.dryRun {
-		e.outf("[预演] 配置校验通过（目标版本：%d），未写入磁盘。\n", saved.Version)
-		return nil
-	}
-	e.outf("配置已更新（版本：%d，目录：%s）。\n", saved.Version, st.Dir.Path)
-	return nil
-}
-
-func (e *runtimeEnv) runConfigReset(args []string) error {
-	pos, flags, err := parseCommandArgs(
-		args,
-		map[string]bool{"--expected-version": true},
-		map[string]bool{"--yes": true, "--dry-run": true},
-	)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return exitcode.InvalidArg(fmt.Sprintf("config reset 不接受位置参数：%v", pos))
-	}
-	var (
-		yes             bool
-		dryRun          bool
-		expectedVersion *int64
-	)
-	for _, f := range flags {
-		switch f.Name {
-		case "--yes":
-			yes = true
-		case "--dry-run":
-			dryRun = true
-		case "--expected-version":
-			v, err := parseExpectedVersion(f.Value)
-			if err != nil {
-				return err
-			}
-			expectedVersion = v
-		}
-	}
-	if !yes && !dryRun {
-		return exitcode.InvalidArg("重置全局配置具有破坏性，请显式传入 --yes 确认（或先使用 --dry-run 预演）")
-	}
-	st, err := e.openStore()
-	if err != nil {
-		return err
-	}
-	saved, err := st.ResetConfig(expectedVersion, dryRun)
-	if err != nil {
-		return err
-	}
-	if e.globals.jsonOutput {
-		return e.emitJSON("config reset", map[string]any{"dryRun": dryRun, "config": saved})
+	if a.jsonMode {
+		return a.writeJSON(map[string]any{"dryRun": dryRun, "config": saved})
 	}
 	if dryRun {
-		e.outf("[预演] 将重置为默认配置（目标版本：%d），未写入磁盘。\n", saved.Version)
+		_, _ = fmt.Fprintln(a.stdout, "[预演] 全局配置校验通过")
 		return nil
 	}
-	e.outf("配置已重置为默认值（版本：%d）。\n", saved.Version)
+	_, _ = fmt.Fprintln(a.stdout, "已更新全局便携配置")
+	return nil
+}
+
+func parseConfigSetArgs(rest []string, cfg *model.Config) (bool, bool, error) {
+	changed := false
+	dryRun := false
+	for i := 0; i < len(rest); i++ {
+		name, inline, hasInline := splitFlag(rest[i])
+		switch name {
+		case "--default-timeout-ms", "--max-output-bytes", "--max-total-chars", "--max-nesting-depth":
+			raw, err := consumeFlagValue(rest, &i, name, inline, hasInline)
+			if err != nil {
+				return false, false, err
+			}
+			v, err := parseIntFlag(raw, name)
+			if err != nil {
+				return false, false, err
+			}
+			applyConfigIntField(cfg, name, v)
+			changed = true
+		case "--dry-run":
+			dryRun = true
+		default:
+			return false, false, exitcode.InvalidArg(fmt.Sprintf("config set 不支持参数 %q", rest[i]))
+		}
+	}
+	return changed, dryRun, nil
+}
+
+func applyConfigIntField(cfg *model.Config, flagName string, v int) {
+	switch flagName {
+	case "--default-timeout-ms":
+		cfg.DefaultTimeoutMs = v
+	case "--max-output-bytes":
+		cfg.MaxOutputBytes = v
+	case "--max-total-chars":
+		cfg.MaxTotalChars = v
+	case "--max-nesting-depth":
+		cfg.MaxNestingDepth = v
+	}
+}
+
+func (a *appContext) cmdConfigReset(st *store.Store, rest []string) error {
+	dryRun := false
+	for _, arg := range rest {
+		if arg == "--dry-run" {
+			dryRun = true
+			continue
+		}
+		return exitcode.InvalidArg(fmt.Sprintf("config reset 不支持参数 %q", arg))
+	}
+	saved, err := st.ResetConfig(dryRun)
+	if err != nil {
+		return err
+	}
+	if a.jsonMode {
+		return a.writeJSON(map[string]any{"dryRun": dryRun, "config": saved})
+	}
+	if dryRun {
+		_, _ = fmt.Fprintln(a.stdout, "[预演] 将恢复默认配置")
+		return nil
+	}
+	_, _ = fmt.Fprintln(a.stdout, "已恢复默认便携配置")
 	return nil
 }

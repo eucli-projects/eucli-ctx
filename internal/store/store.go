@@ -1,619 +1,783 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"eucli-ctx/internal/datadir"
 	"eucli-ctx/internal/exitcode"
+	"eucli-ctx/internal/graph"
 	"eucli-ctx/internal/model"
+	"eucli-ctx/internal/placeholder"
 )
 
 const (
-	configFileName    = "config.json"
-	upstreamsFileName = "upstreams.json"
-	presetsFileName   = "presets.json"
+	configFileName = "config.json"
+	portalFileName = "portal.json"
+	indexFileName  = "index.json"
+	presetsDirName = "presets"
 )
 
-// Store manages portable JSON persistence for config, upstreams, and presets.
+// Store provides atomic, lock-serialized JSON persistence and an auto-synced derived index.
 type Store struct {
-	Dir datadir.Resolved
+	DataDir string
 }
 
-func New(dir datadir.Resolved) *Store {
-	return &Store{Dir: dir}
+// IndexVerifyResult summarizes whether index.json matches the authoritative preset files.
+type IndexVerifyResult struct {
+	InSync  bool     `json:"inSync"`
+	Issues  []string `json:"issues,omitempty"`
+	Presets int      `json:"presets"`
+	Indexed int      `json:"indexed"`
 }
 
-func (s *Store) configPath() string    { return filepath.Join(s.Dir.Path, configFileName) }
-func (s *Store) upstreamsPath() string { return filepath.Join(s.Dir.Path, upstreamsFileName) }
-func (s *Store) presetsPath() string   { return filepath.Join(s.Dir.Path, presetsFileName) }
-
-type upstreamsFile struct {
-	SchemaVersion int                       `json:"schemaVersion"`
-	Version       int64                     `json:"version"`
-	UpdatedAt     string                    `json:"updatedAt,omitempty"`
-	Items         map[string]model.Upstream `json:"items"`
+// WriteOptions controls optimistic concurrency, dry-run planning, and force overrides.
+type WriteOptions struct {
+	ExpectedVersion *uint64
+	DryRun          bool
+	Force           bool
 }
 
-type presetsFile struct {
-	SchemaVersion int                     `json:"schemaVersion"`
-	Version       int64                   `json:"version"`
-	UpdatedAt     string                  `json:"updatedAt,omitempty"`
-	Items         map[string]model.Preset `json:"items"`
+// PresetPatch describes incremental updates applied to an existing preset.
+type PresetPatch struct {
+	Description         *string
+	Content             *string
+	Command             *string
+	Args                *[]string
+	AddEnv              map[string]string
+	RemoveEnv           []string
+	AddTags             []string
+	RemoveTags          []string
+	WorkDir             *string
+	TimeoutMs           *int
+	TrimTrailingNewline *bool
 }
 
-func nowRFC3339() string {
-	return time.Now().UTC().Format(time.RFC3339)
+// New creates a Store rooted at dataDir.
+func New(dataDir string) *Store {
+	return &Store{DataDir: dataDir}
 }
 
-func readJSONStrict(path string, dst any) (bool, error) {
-	raw, err := os.ReadFile(path)
+func (s *Store) resolved() datadir.Resolved {
+	return datadir.Resolved{Path: s.DataDir, Source: "store"}
+}
+
+func (s *Store) configPath() string { return filepath.Join(s.DataDir, configFileName) }
+func (s *Store) portalPath() string { return filepath.Join(s.DataDir, portalFileName) }
+func (s *Store) indexPath() string  { return filepath.Join(s.DataDir, indexFileName) }
+func (s *Store) presetsDir() string { return filepath.Join(s.DataDir, presetsDirName) }
+func (s *Store) presetPath(id string) string {
+	return filepath.Join(s.presetsDir(), id+".json")
+}
+
+// LoadConfig reads config.json or returns clean defaults if not yet initialized.
+func (s *Store) LoadConfig() (model.Config, error) {
+	raw, err := os.ReadFile(s.configPath())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return model.DefaultConfig(), nil
 		}
-		return false, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("读取状态文件失败（%s）：%v", path, err), err)
+		return model.Config{}, exitcode.ConfigErr("CONFIG_READ_FAILED", fmt.Sprintf("读取配置失败：%v", err), err)
 	}
-	if err := model.DecodeStrictJSON(raw, dst); err != nil {
-		return true, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("状态文件格式非法或损坏（%s）：%v", path, err), err)
-	}
-	return true, nil
-}
-
-func marshalIndented(v any) ([]byte, error) {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return nil, exitcode.InternalErr(fmt.Sprintf("序列化状态数据失败：%v", err), err)
-	}
-	return append(b, '\n'), nil
-}
-
-func checkSchemaVersion(path string, ver int) error {
-	if ver != 0 && ver != model.SchemaVersion {
-		return exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("状态文件 %s 的 schemaVersion=%d 不受支持（期望 %d）", path, ver, model.SchemaVersion), nil)
-	}
-	return nil
-}
-
-// --- Config ---
-
-func (s *Store) LoadConfig() (model.Config, error) {
 	cfg := model.DefaultConfig()
-	exists, err := readJSONStrict(s.configPath(), &cfg)
-	if err != nil {
-		return model.Config{}, err
-	}
-	if !exists {
-		return cfg, nil
-	}
-	if cfg.SchemaVersion == 0 {
-		cfg.SchemaVersion = model.SchemaVersion
+	if err := decodeStrictJSON(raw, &cfg); err != nil {
+		return model.Config{}, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("配置 JSON 解析失败：%v", err), err)
 	}
 	if err := cfg.Validate(); err != nil {
-		return model.Config{}, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("配置文件字段非法（%s）：%s", s.configPath(), err.Error()), err)
+		return model.Config{}, exitcode.ConfigErr("CONFIG_INVALID", err.Error(), err)
 	}
 	return cfg, nil
 }
 
-func (s *Store) SaveConfig(next model.Config, expectedVersion *int64, dryRun bool) (model.Config, error) {
-	var saved model.Config
-	execTx := func() error {
-		cur, err := s.LoadConfig()
-		if err != nil {
-			return err
-		}
-		if expectedVersion != nil && cur.Version != *expectedVersion {
-			return exitcode.ConflictErr(
-				"VERSION_CONFLICT",
-				fmt.Sprintf("配置版本冲突：期望版本 %d，当前版本 %d", *expectedVersion, cur.Version),
-			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", cur.Version)
-		}
-		next.SchemaVersion = model.SchemaVersion
-		if err := next.Validate(); err != nil {
-			return err
-		}
-		next.Version = cur.Version + 1
-		next.UpdatedAt = nowRFC3339()
-
-		if !dryRun {
-			raw, err := marshalIndented(next)
-			if err != nil {
-				return err
-			}
-			if err := datadir.WriteFileAtomic(s.configPath(), raw); err != nil {
-				return err
-			}
-		}
-		saved = next
-		return nil
+// SaveConfig validates and atomically writes config.json.
+func (s *Store) SaveConfig(cfg model.Config, dryRun bool) (model.Config, error) {
+	cfg.SchemaVersion = model.SchemaVersion
+	if err := cfg.Validate(); err != nil {
+		return model.Config{}, exitcode.Validation(err.Error())
 	}
-
 	if dryRun {
-		if err := execTx(); err != nil {
-			return model.Config{}, err
-		}
-		return saved, nil
+		return cfg, nil
 	}
-	if err := s.Dir.WithWriteLock(execTx); err != nil {
-		return model.Config{}, err
-	}
-	return saved, nil
-}
-
-func (s *Store) ResetConfig(expectedVersion *int64, dryRun bool) (model.Config, error) {
-	return s.SaveConfig(model.DefaultConfig(), expectedVersion, dryRun)
-}
-
-// --- Upstreams ---
-
-func (s *Store) loadUpstreamsFile() (upstreamsFile, error) {
-	uf := upstreamsFile{
-		SchemaVersion: model.SchemaVersion,
-		Items:         make(map[string]model.Upstream),
-	}
-	exists, err := readJSONStrict(s.upstreamsPath(), &uf)
-	if err != nil {
-		return upstreamsFile{}, err
-	}
-	if !exists {
-		return uf, nil
-	}
-	if err := checkSchemaVersion(s.upstreamsPath(), uf.SchemaVersion); err != nil {
-		return upstreamsFile{}, err
-	}
-	if uf.Items == nil {
-		uf.Items = make(map[string]model.Upstream)
-	}
-	for id, u := range uf.Items {
-		if u.ID == "" {
-			u.ID = id
-		}
-		if err := u.Validate(); err != nil {
-			return upstreamsFile{}, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("上游注册表数据非法（%s / %s）：%s", s.upstreamsPath(), id, err.Error()), err)
-		}
-		uf.Items[id] = u
-	}
-	return uf, nil
-}
-
-func (s *Store) LoadUpstreams() (map[string]model.Upstream, int64, error) {
-	uf, err := s.loadUpstreamsFile()
-	if err != nil {
-		return nil, 0, err
-	}
-	return uf.Items, uf.Version, nil
-}
-
-func (s *Store) GetUpstream(id string) (model.Upstream, error) {
-	items, _, err := s.LoadUpstreams()
-	if err != nil {
-		return model.Upstream{}, err
-	}
-	u, ok := items[id]
-	if !ok {
-		return model.Upstream{}, exitcode.NotFoundErr("UPSTREAM_NOT_FOUND", fmt.Sprintf("上游 %q 不存在", id))
-	}
-	return u, nil
-}
-
-func (s *Store) SetUpstream(u model.Upstream, expectedVersion *int64, dryRun bool) (model.Upstream, bool, error) {
-	if err := u.Validate(); err != nil {
-		return model.Upstream{}, false, err
-	}
-	var saved model.Upstream
-	var created bool
-
-	execTx := func() error {
-		uf, err := s.loadUpstreamsFile()
-		if err != nil {
-			return err
-		}
-		existing, existed := uf.Items[u.ID]
-		var curVer int64
-		if existed {
-			curVer = existing.Version
-		}
-		if expectedVersion != nil && curVer != *expectedVersion {
-			return exitcode.ConflictErr(
-				"VERSION_CONFLICT",
-				fmt.Sprintf("上游 %q 版本冲突：期望版本 %d，当前版本 %d", u.ID, *expectedVersion, curVer),
-			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", curVer)
-		}
-		u.Version = curVer + 1
-		u.UpdatedAt = nowRFC3339()
-
-		if !dryRun {
-			uf.SchemaVersion = model.SchemaVersion
-			uf.Items[u.ID] = u
-			uf.Version++
-			uf.UpdatedAt = u.UpdatedAt
-			raw, err := marshalIndented(uf)
-			if err != nil {
-				return err
-			}
-			if err := datadir.WriteFileAtomic(s.upstreamsPath(), raw); err != nil {
-				return err
-			}
-		}
-		saved = u
-		created = !existed
-		return nil
-	}
-
-	if dryRun {
-		if err := execTx(); err != nil {
-			return model.Upstream{}, false, err
-		}
-		return saved, created, nil
-	}
-	if err := s.Dir.WithWriteLock(execTx); err != nil {
-		return model.Upstream{}, false, err
-	}
-	return saved, created, nil
-}
-
-func (s *Store) PatchUpstream(id string, expectedVersion *int64, dryRun bool, mutator func(cur *model.Upstream) error) (model.Upstream, error) {
-	var saved model.Upstream
-	execTx := func() error {
-		uf, err := s.loadUpstreamsFile()
-		if err != nil {
-			return err
-		}
-		existing, ok := uf.Items[id]
-		if !ok {
-			return exitcode.NotFoundErr("UPSTREAM_NOT_FOUND", fmt.Sprintf("上游 %q 不存在", id))
-		}
-		if expectedVersion != nil && existing.Version != *expectedVersion {
-			return exitcode.ConflictErr(
-				"VERSION_CONFLICT",
-				fmt.Sprintf("上游 %q 版本冲突：期望版本 %d，当前版本 %d", id, *expectedVersion, existing.Version),
-			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", existing.Version)
-		}
-		next := existing
-		if err := mutator(&next); err != nil {
-			return err
-		}
-		next.ID = id
-		if err := next.Validate(); err != nil {
-			return err
-		}
-		next.Version = existing.Version + 1
-		next.UpdatedAt = nowRFC3339()
-
-		if !dryRun {
-			uf.SchemaVersion = model.SchemaVersion
-			uf.Items[id] = next
-			uf.Version++
-			uf.UpdatedAt = next.UpdatedAt
-			raw, err := marshalIndented(uf)
-			if err != nil {
-				return err
-			}
-			if err := datadir.WriteFileAtomic(s.upstreamsPath(), raw); err != nil {
-				return err
-			}
-		}
-		saved = next
-		return nil
-	}
-
-	if dryRun {
-		if err := execTx(); err != nil {
-			return model.Upstream{}, err
-		}
-		return saved, nil
-	}
-	if err := s.Dir.WithWriteLock(execTx); err != nil {
-		return model.Upstream{}, err
-	}
-	return saved, nil
-}
-
-func (s *Store) withWriteTx(dryRun bool, tx func() error) error {
-	if dryRun {
-		return tx()
-	}
-	return s.Dir.WithWriteLock(tx)
-}
-
-func findUpstreamRefs(presets map[string]model.Preset, upstreamID string) []string {
-	var refs []string
-	for name, p := range presets {
-		for _, src := range p.Sources {
-			if src.Upstream == upstreamID {
-				refs = append(refs, name)
-				break
-			}
-		}
-	}
-	sort.Strings(refs)
-	return refs
-}
-
-func findPresetRefs(presets map[string]model.Preset, targetName string) []string {
-	var refs []string
-	for otherName, other := range presets {
-		if otherName == targetName {
-			continue
-		}
-		for _, inc := range other.Includes {
-			if inc == targetName {
-				refs = append(refs, otherName)
-				break
-			}
-		}
-	}
-	sort.Strings(refs)
-	return refs
-}
-
-func (s *Store) RemoveUpstream(id string, expectedVersion *int64, force, dryRun bool) (model.Upstream, error) {
-	var removed model.Upstream
-	err := s.withWriteTx(dryRun, func() error {
-		uf, err := s.loadUpstreamsFile()
-		if err != nil {
-			return err
-		}
-		existing, ok := uf.Items[id]
-		if !ok {
-			return exitcode.NotFoundErr("UPSTREAM_NOT_FOUND", fmt.Sprintf("上游 %q 不存在", id))
-		}
-		if expectedVersion != nil && existing.Version != *expectedVersion {
-			return exitcode.ConflictErr(
-				"VERSION_CONFLICT",
-				fmt.Sprintf("上游 %q 版本冲突：期望版本 %d，当前版本 %d", id, *expectedVersion, existing.Version),
-			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", existing.Version)
-		}
-
-		if !force {
-			presets, _, err := s.LoadPresets()
-			if err != nil {
-				return err
-			}
-			if refs := findUpstreamRefs(presets, id); len(refs) > 0 {
-				return exitcode.ConflictErr(
-					"PRESET_IN_USE",
-					fmt.Sprintf("上游 %q 正被预设引用：%v（如确认删除请显式传入 --force）", id, refs),
-				).WithDetail("referencedBy", refs)
-			}
-		}
-
-		if !dryRun {
-			delete(uf.Items, id)
-			uf.Version++
-			uf.UpdatedAt = nowRFC3339()
-			raw, err := marshalIndented(uf)
-			if err != nil {
-				return err
-			}
-			if err := datadir.WriteFileAtomic(s.upstreamsPath(), raw); err != nil {
-				return err
-			}
-		}
-		removed = existing
-		return nil
+	err := s.resolved().WithWriteLock(func() error {
+		return writeJSONAtomic(s.configPath(), cfg)
 	})
 	if err != nil {
-		return model.Upstream{}, err
+		return model.Config{}, err
 	}
-	return removed, nil
+	return cfg, nil
 }
 
-// --- Presets ---
+// ResetConfig restores default portable configuration.
+func (s *Store) ResetConfig(dryRun bool) (model.Config, error) {
+	return s.SaveConfig(model.DefaultConfig(), dryRun)
+}
 
-func (s *Store) loadPresetsFile() (presetsFile, error) {
-	pf := presetsFile{
-		SchemaVersion: model.SchemaVersion,
-		Items:         make(map[string]model.Preset),
-	}
-	exists, err := readJSONStrict(s.presetsPath(), &pf)
+// LoadPortal reads the user-maintained top-level portal document (empty version 0 if absent).
+func (s *Store) LoadPortal() (model.Portal, error) {
+	raw, err := os.ReadFile(s.portalPath())
 	if err != nil {
-		return presetsFile{}, err
-	}
-	if !exists {
-		return pf, nil
-	}
-	if err := checkSchemaVersion(s.presetsPath(), pf.SchemaVersion); err != nil {
-		return presetsFile{}, err
-	}
-	if pf.Items == nil {
-		pf.Items = make(map[string]model.Preset)
-	}
-	for name, p := range pf.Items {
-		if p.Name == "" {
-			p.Name = name
+		if os.IsNotExist(err) {
+			return model.Portal{SchemaVersion: model.SchemaVersion, Version: 0}, nil
 		}
-		if err := p.Validate(); err != nil {
-			return presetsFile{}, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("预设注册表数据非法（%s / %s）：%s", s.presetsPath(), name, err.Error()), err)
-		}
-		pf.Items[name] = p
+		return model.Portal{}, exitcode.ConfigErr("STORE_CORRUPT", fmt.Sprintf("读取顶层导读失败：%v", err), err)
 	}
-	return pf, nil
-}
-
-func (s *Store) LoadPresets() (map[string]model.Preset, int64, error) {
-	pf, err := s.loadPresetsFile()
-	if err != nil {
-		return nil, 0, err
-	}
-	return pf.Items, pf.Version, nil
-}
-
-func (s *Store) GetPreset(name string) (model.Preset, error) {
-	items, _, err := s.LoadPresets()
-	if err != nil {
-		return model.Preset{}, err
-	}
-	p, ok := items[name]
-	if !ok {
-		return model.Preset{}, exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", name))
+	var p model.Portal
+	if err := decodeStrictJSON(raw, &p); err != nil {
+		return model.Portal{}, exitcode.ConfigErr("STORE_CORRUPT", fmt.Sprintf("顶层导读 JSON 损坏：%v", err), err)
 	}
 	return p, nil
 }
 
-func (s *Store) SetPreset(p model.Preset, expectedVersion *int64, dryRun bool) (model.Preset, bool, error) {
-	p.Tags = model.DeduplicateStrings(p.Tags)
-	if err := p.Validate(); err != nil {
-		return model.Preset{}, false, err
-	}
-	var saved model.Preset
-	var created bool
-
-	execTx := func() error {
-		pf, err := s.loadPresetsFile()
+// SavePortal atomically updates the curated top-level portal document.
+func (s *Store) SavePortal(content string, opts WriteOptions) (model.Portal, error) {
+	var result model.Portal
+	exec := func() error {
+		cur, err := s.LoadPortal()
 		if err != nil {
 			return err
 		}
-		existing, existed := pf.Items[p.Name]
-		var curVer int64
-		if existed {
-			curVer = existing.Version
+		if err := checkExpectedVersion("portal", cur.Version, opts.ExpectedVersion); err != nil {
+			return err
 		}
-		if expectedVersion != nil && curVer != *expectedVersion {
-			return exitcode.ConflictErr(
-				"VERSION_CONFLICT",
-				fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", p.Name, *expectedVersion, curVer),
-			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", curVer)
+		next := model.Portal{
+			SchemaVersion: model.SchemaVersion,
+			Version:       cur.Version + 1,
+			Content:       content,
+			UpdatedAt:     nowUTC(),
 		}
-		p.Version = curVer + 1
-		p.UpdatedAt = nowRFC3339()
-
-		if !dryRun {
-			pf.SchemaVersion = model.SchemaVersion
-			pf.Items[p.Name] = p
-			pf.Version++
-			pf.UpdatedAt = p.UpdatedAt
-			raw, err := marshalIndented(pf)
-			if err != nil {
-				return err
-			}
-			if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
-				return err
-			}
+		result = next
+		if opts.DryRun {
+			return nil
 		}
-		saved = p
-		created = !existed
-		return nil
+		return writeJSONAtomic(s.portalPath(), next)
 	}
 
-	if dryRun {
-		if err := execTx(); err != nil {
-			return model.Preset{}, false, err
+	if opts.DryRun {
+		if err := exec(); err != nil {
+			return model.Portal{}, err
 		}
-		return saved, created, nil
+		return result, nil
 	}
-	if err := s.Dir.WithWriteLock(execTx); err != nil {
-		return model.Preset{}, false, err
+	if err := s.resolved().WithWriteLock(exec); err != nil {
+		return model.Portal{}, err
 	}
-	return saved, created, nil
+	return result, nil
 }
 
-func (s *Store) PatchPreset(name string, expectedVersion *int64, dryRun bool, mutator func(cur *model.Preset) error) (model.Preset, error) {
+// ClearPortal clears the portal body while advancing its version number.
+func (s *Store) ClearPortal(opts WriteOptions) (model.Portal, error) {
+	return s.SavePortal("", opts)
+}
+
+// GetPreset loads a single authoritative preset by ID.
+func (s *Store) GetPreset(id string) (model.Preset, error) {
+	if err := model.ValidateID(id); err != nil {
+		return model.Preset{}, exitcode.InvalidArg(err.Error())
+	}
+	return s.readPresetFile(s.presetPath(id), id)
+}
+
+func (s *Store) readPresetFile(path, expectedID string) (model.Preset, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return model.Preset{}, exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", expectedID)).
+				WithDetail("presetId", expectedID)
+		}
+		return model.Preset{}, exitcode.ConfigErr("STORE_CORRUPT", fmt.Sprintf("读取预设 %q 失败：%v", expectedID, err), err)
+	}
+	var p model.Preset
+	if err := decodeStrictJSON(raw, &p); err != nil {
+		return model.Preset{}, exitcode.ConfigErr("STORE_CORRUPT", fmt.Sprintf("预设文件 %q 损坏：%v", filepath.Base(path), err), err)
+	}
+	if expectedID != "" && p.ID != expectedID {
+		return model.Preset{}, exitcode.ConfigErr(
+			"STORE_CORRUPT",
+			fmt.Sprintf("预设文件 %q 内 ID=%q 与文件名不一致", filepath.Base(path), p.ID),
+			nil,
+		)
+	}
+	if err := p.ValidateStructural(); err != nil {
+		return model.Preset{}, exitcode.ConfigErr("STORE_CORRUPT", fmt.Sprintf("预设 %q 结构无效：%v", p.ID, err), err)
+	}
+	return p, nil
+}
+
+// LoadAllPresets loads every authoritative preset from presets/*.json.
+func (s *Store) LoadAllPresets() (map[string]model.Preset, error) {
+	entries, err := os.ReadDir(s.presetsDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]model.Preset{}, nil
+		}
+		return nil, exitcode.ConfigErr("STORE_CORRUPT", fmt.Sprintf("扫描预设目录失败：%v", err), err)
+	}
+	result := make(map[string]model.Preset, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		expectedID := strings.TrimSuffix(entry.Name(), ".json")
+		p, err := s.readPresetFile(filepath.Join(s.presetsDir(), entry.Name()), expectedID)
+		if err != nil {
+			return nil, err
+		}
+		result[p.ID] = p
+	}
+	return result, nil
+}
+
+// ListPresets lists presets sorted by ID, optionally filtered by kind and tag.
+func (s *Store) ListPresets(kind model.PresetKind, tag string) ([]model.Preset, error) {
+	if kind != "" && kind != model.KindText && kind != model.KindCommand {
+		return nil, exitcode.InvalidArg("筛选类型 --kind 仅支持 text 或 command")
+	}
+	all, err := s.LoadAllPresets()
+	if err != nil {
+		return nil, err
+	}
+	tagFilter := strings.TrimSpace(tag)
+	out := make([]model.Preset, 0, len(all))
+	for _, p := range all {
+		if kind != "" && p.Kind != kind {
+			continue
+		}
+		if tagFilter != "" && !containsTag(p.Tags, tagFilter) {
+			continue
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// SavePreset validates structure, placeholders, referential existence, and write-time
+// cycle freedom before atomically writing the preset and syncing index.json.
+func (s *Store) SavePreset(candidate model.Preset, opts WriteOptions) (model.Preset, error) {
 	var saved model.Preset
-	execTx := func() error {
-		pf, err := s.loadPresetsFile()
+	exec := func() error {
+		all, err := s.LoadAllPresets()
 		if err != nil {
 			return err
 		}
-		existing, ok := pf.Items[name]
-		if !ok {
-			return exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", name))
+		existing, exists := all[candidate.ID]
+		var curVersion uint64
+		if exists {
+			curVersion = existing.Version
 		}
-		if expectedVersion != nil && existing.Version != *expectedVersion {
-			return exitcode.ConflictErr(
-				"VERSION_CONFLICT",
-				fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", name, *expectedVersion, existing.Version),
-			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", existing.Version)
-		}
-		next := existing
-		if err := mutator(&next); err != nil {
+		if err := checkExpectedVersion(candidate.ID, curVersion, opts.ExpectedVersion); err != nil {
 			return err
 		}
-		next.Name = name
-		next.Tags = model.DeduplicateStrings(next.Tags)
-		if err := next.Validate(); err != nil {
-			return err
-		}
-		next.Version = existing.Version + 1
-		next.UpdatedAt = nowRFC3339()
 
-		if !dryRun {
-			pf.SchemaVersion = model.SchemaVersion
-			pf.Items[name] = next
-			pf.Version++
-			pf.UpdatedAt = next.UpdatedAt
-			raw, err := marshalIndented(pf)
-			if err != nil {
-				return err
-			}
-			if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
-				return err
-			}
+		candidate.SchemaVersion = model.SchemaVersion
+		candidate.Tags = model.NormalizeTags(candidate.Tags)
+		if err := validatePresetWriteGates(all, candidate); err != nil {
+			return err
 		}
-		saved = next
-		return nil
+
+		now := nowUTC()
+		if exists {
+			candidate.CreatedAt = existing.CreatedAt
+		} else {
+			candidate.CreatedAt = now
+		}
+		candidate.UpdatedAt = now
+		candidate.Version = curVersion + 1
+		saved = candidate
+
+		if opts.DryRun {
+			return nil
+		}
+		return s.commitPresetAndIndex(all, candidate)
 	}
+	return saved, s.runWriteOp(opts.DryRun, exec)
+}
 
+// PatchPreset applies incremental updates to an existing preset with all write-time gates enforced.
+func (s *Store) PatchPreset(id string, patch PresetPatch, opts WriteOptions) (model.Preset, error) {
+	if err := model.ValidateID(id); err != nil {
+		return model.Preset{}, exitcode.InvalidArg(err.Error())
+	}
+	var saved model.Preset
+	exec := func() error {
+		all, err := s.LoadAllPresets()
+		if err != nil {
+			return err
+		}
+		cur, ok := all[id]
+		if !ok {
+			return exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", id)).
+				WithDetail("presetId", id)
+		}
+		if err := checkExpectedVersion(id, cur.Version, opts.ExpectedVersion); err != nil {
+			return err
+		}
+
+		next, err := applyPresetPatch(cur, patch)
+		if err != nil {
+			return err
+		}
+		if err := validatePresetWriteGates(all, next); err != nil {
+			return err
+		}
+
+		next.Version = cur.Version + 1
+		next.UpdatedAt = nowUTC()
+		saved = next
+
+		if opts.DryRun {
+			return nil
+		}
+		return s.commitPresetAndIndex(all, next)
+	}
+	return saved, s.runWriteOp(opts.DryRun, exec)
+}
+
+func (s *Store) runWriteOp(dryRun bool, fn func() error) error {
 	if dryRun {
-		if err := execTx(); err != nil {
+		return fn()
+	}
+	return s.resolved().WithWriteLock(fn)
+}
+
+func (s *Store) commitPresetAndIndex(all map[string]model.Preset, p model.Preset) error {
+	if err := writeJSONAtomic(s.presetPath(p.ID), p); err != nil {
+		return err
+	}
+	all[p.ID] = p
+	return s.writeDerivedIndex(all)
+}
+
+func validatePresetWriteGates(all map[string]model.Preset, candidate model.Preset) error {
+	if err := candidate.ValidateStructural(); err != nil {
+		return exitcode.Validation(err.Error())
+	}
+	var refs []string
+	if candidate.Kind == model.KindText {
+		extracted, err := placeholder.ExtractRefs(candidate.Content)
+		if err != nil {
+			return err
+		}
+		refs = extracted
+		for _, ref := range refs {
+			if ref == candidate.ID {
+				return exitcode.ConflictErr(
+					"CYCLE_DETECTED",
+					fmt.Sprintf("检测到预设循环引用：%s -> %s", candidate.ID, candidate.ID),
+				).WithDetail("cycle", []string{candidate.ID, candidate.ID})
+			}
+			if _, ok := all[ref]; !ok {
+				return exitcode.NotFoundErr(
+					"DANGLING_REFERENCE",
+					fmt.Sprintf("预设 %q 引用了尚未注册的预设 %q，请先创建目标预设", candidate.ID, ref),
+				).WithDetail("presetId", candidate.ID).WithDetail("missingId", ref)
+			}
+		}
+	}
+	g, err := graph.Build(all)
+	if err != nil {
+		return err
+	}
+	return g.CheckCandidate(candidate.ID, refs)
+}
+
+func applyPresetPatch(cur model.Preset, patch PresetPatch) (model.Preset, error) {
+	next := clonePreset(cur)
+	if patch.Description != nil {
+		next.Description = *patch.Description
+	}
+	if len(patch.AddTags) > 0 || len(patch.RemoveTags) > 0 {
+		next.Tags = applyTagPatch(next.Tags, patch.AddTags, patch.RemoveTags)
+	}
+	switch next.Kind {
+	case model.KindText:
+		if err := applyTextPatch(&next, patch); err != nil {
 			return model.Preset{}, err
 		}
-		return saved, nil
+	case model.KindCommand:
+		if err := applyCommandPatch(&next, patch); err != nil {
+			return model.Preset{}, err
+		}
 	}
-	if err := s.Dir.WithWriteLock(execTx); err != nil {
-		return model.Preset{}, err
-	}
-	return saved, nil
+	next.Tags = model.NormalizeTags(next.Tags)
+	return next, nil
 }
 
-func (s *Store) RemovePreset(name string, expectedVersion *int64, force, dryRun bool) (model.Preset, error) {
+func clonePreset(cur model.Preset) model.Preset {
+	next := cur
+	if cur.Args != nil {
+		next.Args = append([]string(nil), cur.Args...)
+	}
+	if cur.Env != nil {
+		next.Env = make(map[string]string, len(cur.Env))
+		for k, v := range cur.Env {
+			next.Env[k] = v
+		}
+	}
+	if cur.Tags != nil {
+		next.Tags = append([]string(nil), cur.Tags...)
+	}
+	return next
+}
+
+func applyTextPatch(next *model.Preset, patch PresetPatch) error {
+	if patch.Command != nil || patch.Args != nil || len(patch.AddEnv) > 0 || len(patch.RemoveEnv) > 0 ||
+		patch.WorkDir != nil || patch.TimeoutMs != nil || patch.TrimTrailingNewline != nil {
+		return exitcode.Validation(fmt.Sprintf("文本型预设 %q 不支持修改外部命令字段", next.ID))
+	}
+	if patch.Content != nil {
+		next.Content = *patch.Content
+	}
+	return nil
+}
+
+func applyCommandPatch(next *model.Preset, patch PresetPatch) error {
+	if patch.Content != nil {
+		return exitcode.Validation(fmt.Sprintf("程序型预设 %q 不支持修改正文内容字段", next.ID))
+	}
+	if patch.Command != nil {
+		next.Command = *patch.Command
+	}
+	if patch.Args != nil {
+		next.Args = append([]string(nil), (*patch.Args)...)
+	}
+	if len(patch.AddEnv) > 0 {
+		if next.Env == nil {
+			next.Env = make(map[string]string, len(patch.AddEnv))
+		}
+		for k, v := range patch.AddEnv {
+			next.Env[k] = v
+		}
+	}
+	for _, k := range patch.RemoveEnv {
+		delete(next.Env, k)
+	}
+	if len(next.Env) == 0 {
+		next.Env = nil
+	}
+	if patch.WorkDir != nil {
+		next.WorkDir = *patch.WorkDir
+	}
+	if patch.TimeoutMs != nil {
+		next.TimeoutMs = *patch.TimeoutMs
+	}
+	if patch.TrimTrailingNewline != nil {
+		next.TrimTrailingNewline = *patch.TrimTrailingNewline
+	}
+	return nil
+}
+
+// RemovePreset deletes a preset unless other presets reference it (overridable via Force).
+func (s *Store) RemovePreset(id string, opts WriteOptions) (model.Preset, error) {
+	if err := model.ValidateID(id); err != nil {
+		return model.Preset{}, exitcode.InvalidArg(err.Error())
+	}
 	var removed model.Preset
-	err := s.withWriteTx(dryRun, func() error {
-		pf, err := s.loadPresetsFile()
+	exec := func() error {
+		all, err := s.LoadAllPresets()
 		if err != nil {
 			return err
 		}
-		existing, ok := pf.Items[name]
+		cur, ok := all[id]
 		if !ok {
-			return exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", name))
+			return exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", id)).
+				WithDetail("presetId", id)
 		}
-		if expectedVersion != nil && existing.Version != *expectedVersion {
-			return exitcode.ConflictErr(
-				"VERSION_CONFLICT",
-				fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", name, *expectedVersion, existing.Version),
-			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", existing.Version)
+		if err := checkExpectedVersion(id, cur.Version, opts.ExpectedVersion); err != nil {
+			return err
 		}
 
-		if !force {
-			if refs := findPresetRefs(pf.Items, name); len(refs) > 0 {
-				return exitcode.ConflictErr(
-					"PRESET_IN_USE",
-					fmt.Sprintf("预设 %q 正被其他预设引用：%v（如确认删除请显式传入 --force）", name, refs),
-				).WithDetail("referencedBy", refs)
-			}
-		}
-
-		if !dryRun {
-			delete(pf.Items, name)
-			pf.Version++
-			pf.UpdatedAt = nowRFC3339()
-			raw, err := marshalIndented(pf)
+		if !opts.Force {
+			g, err := graph.Build(all)
 			if err != nil {
 				return err
 			}
-			if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
+			callers, err := g.DirectCallers(id)
+			if err != nil {
 				return err
 			}
+			if len(callers) > 0 {
+				return exitcode.ConflictErr(
+					"PRESET_IN_USE",
+					fmt.Sprintf("预设 %q 正被其他预设引用（%s）；如需强制删除请附加 --force", id, strings.Join(callers, ", ")),
+				).WithDetail("presetId", id).WithDetail("callers", callers)
+			}
 		}
-		removed = existing
-		return nil
-	})
-	if err != nil {
+
+		removed = cur
+		if opts.DryRun {
+			return nil
+		}
+		if err := os.Remove(s.presetPath(id)); err != nil && !os.IsNotExist(err) {
+			return exitcode.InternalErr(fmt.Sprintf("删除预设 %q 失败：%v", id, err), err)
+		}
+		delete(all, id)
+		return s.writeDerivedIndex(all)
+	}
+
+	if opts.DryRun {
+		if err := exec(); err != nil {
+			return model.Preset{}, err
+		}
+		return removed, nil
+	}
+	if err := s.resolved().WithWriteLock(exec); err != nil {
 		return model.Preset{}, err
 	}
 	return removed, nil
+}
+
+// LoadIndex reads index.json; if absent and no presets exist, returns an empty index.
+func (s *Store) LoadIndex() (model.Index, error) {
+	raw, err := os.ReadFile(s.indexPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			all, lerr := s.LoadAllPresets()
+			if lerr == nil && len(all) == 0 {
+				return model.Index{
+					SchemaVersion: model.SchemaVersion,
+					Entries:       []model.IndexEntry{},
+					Callers:       map[string][]string{},
+				}, nil
+			}
+			return model.Index{}, exitcode.ConfigErr("INDEX_MISSING", "派生索引 index.json 不存在，请运行 ectx index rebuild 重建", err)
+		}
+		return model.Index{}, exitcode.ConfigErr("INDEX_CORRUPT", fmt.Sprintf("读取索引失败：%v", err), err)
+	}
+	var idx model.Index
+	if err := decodeStrictJSON(raw, &idx); err != nil {
+		return model.Index{}, exitcode.ConfigErr("INDEX_CORRUPT", fmt.Sprintf("索引 index.json 损坏：%v", err), err)
+	}
+	if idx.Entries == nil {
+		idx.Entries = []model.IndexEntry{}
+	}
+	if idx.Callers == nil {
+		idx.Callers = map[string][]string{}
+	}
+	return idx, nil
+}
+
+// VerifyIndex compares index.json against the authoritative presets/*.json files.
+func (s *Store) VerifyIndex() (IndexVerifyResult, error) {
+	all, err := s.LoadAllPresets()
+	if err != nil {
+		return IndexVerifyResult{}, err
+	}
+	expected, err := buildIndexModel(all)
+	if err != nil {
+		return IndexVerifyResult{}, err
+	}
+
+	raw, readErr := os.ReadFile(s.indexPath())
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			if len(all) == 0 {
+				return IndexVerifyResult{InSync: true, Presets: 0, Indexed: 0}, nil
+			}
+			return IndexVerifyResult{
+				InSync:  false,
+				Issues:  []string{"index.json 缺失"},
+				Presets: len(all),
+				Indexed: 0,
+			}, nil
+		}
+		return IndexVerifyResult{}, exitcode.ConfigErr("INDEX_CORRUPT", fmt.Sprintf("读取 index.json 失败：%v", readErr), readErr)
+	}
+
+	var actual model.Index
+	if err := decodeStrictJSON(raw, &actual); err != nil {
+		return IndexVerifyResult{
+			InSync:  false,
+			Issues:  []string{fmt.Sprintf("index.json JSON 损坏：%v", err)},
+			Presets: len(all),
+			Indexed: 0,
+		}, nil
+	}
+
+	var issues []string
+	if actual.SchemaVersion != model.SchemaVersion {
+		issues = append(issues, fmt.Sprintf("schemaVersion 不一致：实际 %d，期望 %d", actual.SchemaVersion, model.SchemaVersion))
+	}
+	if !reflect.DeepEqual(actual.Entries, expected.Entries) {
+		issues = append(issues, "entries 与 presets/*.json 事实源不一致")
+	}
+	if !reflect.DeepEqual(normalizeCallersMap(actual.Callers), normalizeCallersMap(expected.Callers)) {
+		issues = append(issues, "callers 反向引用表与事实源不一致")
+	}
+
+	return IndexVerifyResult{
+		InSync:  len(issues) == 0,
+		Issues:  issues,
+		Presets: len(all),
+		Indexed: len(actual.Entries),
+	}, nil
+}
+
+// RebuildIndex deterministically regenerates index.json from presets/*.json under lock.
+func (s *Store) RebuildIndex() (model.Index, error) {
+	var rebuilt model.Index
+	err := s.resolved().WithWriteLock(func() error {
+		all, err := s.LoadAllPresets()
+		if err != nil {
+			return err
+		}
+		idx, err := buildIndexModel(all)
+		if err != nil {
+			return err
+		}
+		if err := writeJSONAtomic(s.indexPath(), idx); err != nil {
+			return err
+		}
+		rebuilt = idx
+		return nil
+	})
+	if err != nil {
+		return model.Index{}, err
+	}
+	return rebuilt, nil
+}
+
+func (s *Store) writeDerivedIndex(all map[string]model.Preset) error {
+	idx, err := buildIndexModel(all)
+	if err != nil {
+		return err
+	}
+	return writeJSONAtomic(s.indexPath(), idx)
+}
+
+func buildIndexModel(all map[string]model.Preset) (model.Index, error) {
+	ids := make([]string, 0, len(all))
+	for id := range all {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	entries := make([]model.IndexEntry, 0, len(ids))
+	callerSets := make(map[string]map[string]struct{})
+
+	for _, id := range ids {
+		p := all[id]
+		var refs []string
+		if p.Kind == model.KindText {
+			extracted, err := placeholder.ExtractRefs(p.Content)
+			if err != nil {
+				return model.Index{}, err
+			}
+			refs = extracted
+			for _, ref := range refs {
+				if callerSets[ref] == nil {
+					callerSets[ref] = make(map[string]struct{})
+				}
+				callerSets[ref][p.ID] = struct{}{}
+			}
+		}
+		entries = append(entries, model.IndexEntry{
+			ID:          p.ID,
+			Kind:        p.Kind,
+			Description: p.Description,
+			Tags:        append([]string(nil), p.Tags...),
+			Version:     p.Version,
+			Refs:        refs,
+			Command:     p.Command,
+			UpdatedAt:   p.UpdatedAt,
+		})
+	}
+
+	callers := make(map[string][]string, len(callerSets))
+	for target, set := range callerSets {
+		list := make([]string, 0, len(set))
+		for c := range set {
+			list = append(list, c)
+		}
+		sort.Strings(list)
+		callers[target] = list
+	}
+
+	return model.Index{
+		SchemaVersion: model.SchemaVersion,
+		GeneratedAt:   nowUTC(),
+		Entries:       entries,
+		Callers:       callers,
+	}, nil
+}
+
+func normalizeCallersMap(m map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(m))
+	for k, v := range m {
+		if len(v) == 0 {
+			continue
+		}
+		cp := append([]string(nil), v...)
+		sort.Strings(cp)
+		out[k] = cp
+	}
+	return out
+}
+
+func checkExpectedVersion(name string, actual uint64, expected *uint64) error {
+	if expected == nil {
+		return nil
+	}
+	if actual != *expected {
+		return exitcode.ConflictErr(
+			"VERSION_CONFLICT",
+			fmt.Sprintf("目标 %q 版本冲突：期望版本 %d，实际版本 %d", name, *expected, actual),
+		).WithDetail("target", name).WithDetail("expectedVersion", *expected).WithDetail("actualVersion", actual)
+	}
+	return nil
+}
+
+func applyTagPatch(cur, add, remove []string) []string {
+	removeSet := make(map[string]struct{}, len(remove))
+	for _, t := range remove {
+		removeSet[strings.TrimSpace(t)] = struct{}{}
+	}
+	var out []string
+	for _, t := range cur {
+		if _, drop := removeSet[t]; !drop {
+			out = append(out, t)
+		}
+	}
+	out = append(out, add...)
+	return model.NormalizeTags(out)
+}
+
+func containsTag(tags []string, want string) bool {
+	for _, t := range tags {
+		if strings.EqualFold(t, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSONAtomic(path string, v any) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return exitcode.InternalErr(fmt.Sprintf("序列化 JSON 失败：%v", err), err)
+	}
+	return datadir.WriteFileAtomic(path, buf.Bytes())
+}
+
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func nowUTC() string {
+	return time.Now().UTC().Format(time.RFC3339)
 }

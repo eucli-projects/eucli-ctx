@@ -1,6 +1,6 @@
 //go:build windows
 
-package protocol
+package runner
 
 import (
 	"os/exec"

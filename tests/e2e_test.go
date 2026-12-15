@@ -4,349 +4,246 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-
-	"eucli-ctx/internal/exitcode"
-	"eucli-ctx/internal/model"
 )
 
-func buildBinary(t *testing.T, pkg, outPath string) string {
+func buildTestBinary(t *testing.T) string {
 	t.Helper()
-	if runtime.GOOS == "windows" && !strings.HasSuffix(outPath, ".exe") {
-		outPath += ".exe"
+	exeName := "ectx"
+	if runtime.GOOS == "windows" {
+		exeName += ".exe"
 	}
-	cmd := exec.Command("go", "build", "-trimpath", "-o", outPath, pkg)
-	cmd.Dir = ".."
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("failed to build %s: %v\n%s", pkg, err, string(out))
+	outPath := filepath.Join(t.TempDir(), exeName)
+	cmd := exec.Command("go", "build", "-o", outPath, "../cmd/ectx")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build ectx: %v\n%s", err, string(out))
 	}
 	return outPath
 }
 
-func buildMockExecUpstream(t *testing.T, dir string) string {
+func runCLI(t *testing.T, bin, dataDir, stdin string, args ...string) (string, string, int) {
 	t.Helper()
-	src := `package main
-
-import (
-	"encoding/json"
-	"io"
-	"os"
-)
-
-func main() {
-	raw, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		os.Exit(2)
-	}
-	var req map[string]any
-	if err := json.Unmarshal(raw, &req); err != nil {
-		os.Exit(2)
-	}
-	if req["action"] == "probe" {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-			"protocolVersion": 1,
-			"ok":              true,
-			"provider": map[string]any{
-				"id":          "local-cli",
-				"name":        "Local Exec Adapter",
-				"version":     "0.2.0",
-				"description": "Mock ECP v1 exec provider",
-			},
-		})
-		return
-	}
-	params, _ := req["params"].(map[string]any)
-	topic, _ := params["topic"].(string)
-	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"protocolVersion": 1,
-		"ok":              true,
-		"items": []map[string]any{{
-			"id":      "exec-doc-1",
-			"title":   "本地适配器片段",
-			"source":  "local-cli://" + topic,
-			"format":  "markdown",
-			"content": "来自本地适配器的主题：" + topic,
-		}},
-	})
-}
-`
-	srcFile := filepath.Join(dir, "mock_exec.go")
-	if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	outBin := filepath.Join(dir, "mock-ecp-adapter")
-	if runtime.GOOS == "windows" {
-		outBin += ".exe"
-	}
-	cmd := exec.Command("go", "build", "-o", outBin, srcFile)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("build mock exec upstream failed: %v\n%s", err, string(out))
-	}
-	return outBin
-}
-
-type cliRunResult struct {
-	ExitCode int
-	Stdout   string
-	Stderr   string
-}
-
-func runCLI(t *testing.T, bin, cwd, stdin string, extraEnv map[string]string, args ...string) cliRunResult {
-	t.Helper()
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = cwd
+	fullArgs := append([]string{"--data-dir", dataDir}, args...)
+	cmd := exec.Command(bin, fullArgs...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	env := make([]string, 0, len(os.Environ())+len(extraEnv))
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(strings.ToUpper(kv), model.DataDirEnvVar+"=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	for k, v := range extraEnv {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
 	err := cmd.Run()
-
 	code := 0
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			code = exitErr.ExitCode()
 		} else {
-			t.Fatalf("failed to execute CLI: %v", err)
+			t.Fatalf("failed to spawn ectx: %v", err)
 		}
 	}
-	return cliRunResult{
-		ExitCode: code,
-		Stdout:   stdout.String(),
-		Stderr:   stderr.String(),
-	}
+	return outBuf.String(), errBuf.String(), code
 }
 
-func TestE2EPortableZeroCWDPollutionAndMultiUpstreamWorkflow(t *testing.T) {
-	tmp := t.TempDir()
-	binDir := filepath.Join(tmp, "bin")
-	cwdDir := filepath.Join(tmp, "empty-cwd")
-	adapterDir := filepath.Join(tmp, "adapter")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
+// buildMiniHelper builds a tiny cross-platform Go executable used as an external command preset in E2E tests.
+func buildMiniHelper(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	src := `package main
+import (
+	"fmt"
+	"os"
+)
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "touch" && len(os.Args) > 2 {
+		_ = os.WriteFile(os.Args[2], []byte("touched"), 0o644)
+		fmt.Print("TOUCHED")
+		return
 	}
-	if err := os.MkdirAll(cwdDir, 0o755); err != nil {
-		t.Fatal(err)
+	if len(os.Args) > 1 && os.Args[1] == "fail" {
+		fmt.Fprintln(os.Stderr, "helper intentional failure")
+		os.Exit(9)
 	}
-	if err := os.MkdirAll(adapterDir, 0o755); err != nil {
-		t.Fatal(err)
+	if len(os.Args) > 1 {
+		fmt.Print(os.Args[1])
+	}
+}
+`
+	srcFile := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {
+		t.Fatalf("write helper main.go: %v", err)
+	}
+	exeName := "minihelper"
+	if runtime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	binPath := filepath.Join(dir, exeName)
+	cmd := exec.Command("go", "build", "-o", binPath, srcFile)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build minihelper: %v\n%s", err, string(out))
+	}
+	return binPath
+}
+
+func TestE2EUnifiedPresetsPortalTreeSearchAndCycleFailFast(t *testing.T) {
+	bin := buildTestBinary(t)
+	helper := buildMiniHelper(t)
+	dataDir := filepath.Join(t.TempDir(), "ectx-data")
+
+	// 1. Portal lifecycle: empty -> set via content-file -> show -> update via JSON spec -> clear.
+	docFile := filepath.Join(t.TempDir(), "portal.md")
+	if err := os.WriteFile(docFile, []byte("# 核心预设导读\n- `root-doc`: 总入口"), 0o644); err != nil {
+		t.Fatalf("write portal doc: %v", err)
+	}
+	out, stderr, code := runCLI(t, bin, dataDir, "", "portal", "set", "--content-file", docFile, "--json")
+	if code != 0 || !strings.Contains(out, `"ok": true`) {
+		t.Fatalf("portal set failed code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	out, stderr, code = runCLI(t, bin, dataDir, "", "portal")
+	if code != 0 || !strings.Contains(out, "核心预设导读") {
+		t.Fatalf("portal show failed code=%d out=%q stderr=%s", code, out, stderr)
 	}
 
-	ectxBin := buildBinary(t, "./cmd/ectx", filepath.Join(binDir, "ectx"))
-	adapterBin := buildMockExecUpstream(t, adapterDir)
-
-	var fetchHitCount int
-	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/ecp/v1/probe":
-			_ = json.NewEncoder(w).Encode(model.ProbeResponse{
-				ProtocolVersion: 1,
-				OK:              true,
-				Provider: &model.ProviderInfo{
-					ID:      "hypercortex-mock",
-					Name:    "HyperCortex Mock",
-					Version: "1.0.0",
-				},
-			})
-		case "/ecp/v1/fetch":
-			fetchHitCount++
-			if r.Header.Get("Authorization") != "Bearer top-secret-token" {
-				w.WriteHeader(http.StatusUnauthorized)
-				_ = json.NewEncoder(w).Encode(model.FetchResponse{
-					ProtocolVersion: 1,
-					OK:              false,
-					Error:           &model.ProtocolError{Code: "UNAUTHORIZED", Message: "bad token"},
-				})
-				return
-			}
-			var req model.FetchRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			repo, _ := req.Params["repo"].(string)
-			_ = json.NewEncoder(w).Encode(model.FetchResponse{
-				ProtocolVersion: 1,
-				OK:              true,
-				Items: []model.ContextItem{{
-					ID:      "20261205204103396",
-					Title:   "文档体系总规范",
-					Source:  repo + " / Notes/20261205204103396",
-					Format:  "markdown",
-					Version: "1796694266044",
-					Content: "来自知识库仓库[" + repo + "]的核心规范正文。",
-				}},
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer httpSrv.Close()
-
-	// 1. Version, help, and guide commands succeed.
-	res := runCLI(t, ectxBin, cwdDir, "", nil, "--version")
-	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "0.1.0") {
-		t.Fatalf("unexpected --version: %+v", res)
-	}
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "guide", "protocol")
-	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "/ecp/v1/fetch") {
-		t.Fatalf("unexpected guide protocol: %+v", res)
-	}
-
-	// 2. Register HTTP upstream (with secret Authorization header) in default portable mode.
-	res = runCLI(t, ectxBin, cwdDir, "", nil,
-		"upstream", "set", "kb",
-		"--kind", "http",
-		"--endpoint", httpSrv.URL,
-		"--header", "Authorization=Bearer top-secret-token",
-		"--desc", "模拟知识库服务",
+	// 2. Register external command presets (zero protocol) + nested text presets via CLI & JSON spec.
+	_, stderr, code = runCLI(t, bin, dataDir, "",
+		"preset", "set", "cmd-leaf", "--kind", "command",
+		"--desc", "External raw stdout tool",
+		"--tag", "external",
+		"--command", helper,
+		"--arg", "RAW_FROM_CMD {{literal-not-parsed}}",
 	)
-	if res.ExitCode != 0 {
-		t.Fatalf("upstream set kb failed: %+v", res)
+	if code != 0 {
+		t.Fatalf("preset set cmd-leaf failed code=%d stderr=%s", code, stderr)
 	}
 
-	// Verify secret is masked in upstream show output.
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "upstream", "show", "kb", "--json")
-	if res.ExitCode != 0 || strings.Contains(res.Stdout, "top-secret-token") || !strings.Contains(res.Stdout, model.RedactedPlaceholder) {
-		t.Fatalf("secret redaction failed: %+v", res)
+	// Register leaf-d, leaf-e, mid-b, mid-c, root-a (tree: root-a -> mid-b, mid-c; mid-b -> cmd-leaf, leaf-d; mid-c -> leaf-e)
+	_, stderr, code = runCLI(t, bin, dataDir, "", "preset", "set", "leaf-d", "--kind", "text", "--desc", "Leaf D", "--content", "TEXT_D")
+	if code != 0 {
+		t.Fatalf("set leaf-d failed: %s", stderr)
+	}
+	_, stderr, code = runCLI(t, bin, dataDir, "", "preset", "set", "leaf-e", "--kind", "text", "--desc", "Leaf E", "--content", "TEXT_E")
+	if code != 0 {
+		t.Fatalf("set leaf-e failed: %s", stderr)
+	}
+	// Via JSON spec on stdin!
+	midBSpec := `{"kind":"text","description":"Mid B layer","tags":["layer"],"content":"B[{{cmd-leaf}} + {{leaf-d}}]"}`
+	_, stderr, code = runCLI(t, bin, dataDir, midBSpec, "preset", "set", "mid-b", "--spec-file", "-")
+	if code != 0 {
+		t.Fatalf("set mid-b via JSON stdin failed: %s", stderr)
+	}
+	_, stderr, code = runCLI(t, bin, dataDir, "", "preset", "set", "mid-c", "--kind", "text", "--content", "C[{{leaf-e}}]")
+	if code != 0 {
+		t.Fatalf("set mid-c failed: %s", stderr)
+	}
+	_, stderr, code = runCLI(t, bin, dataDir, "", "preset", "set", "root-a", "--kind", "text", "--desc", "Top root", "--content", "ROOT({{mid-b}} | {{mid-c}})")
+	if code != 0 {
+		t.Fatalf("set root-a failed: %s", stderr)
 	}
 
-	// 3. Register EXEC upstream via --spec-file - (stdin channel).
-	execSpec, _ := json.Marshal(map[string]any{
-		"kind":        "exec",
-		"description": "模拟本地命令行上游",
-		"command":     adapterBin,
-	})
-	res = runCLI(t, ectxBin, cwdDir, string(execSpec), nil, "upstream", "set", "local", "--spec-file", "-")
-	if res.ExitCode != 0 {
-		t.Fatalf("upstream set local via stdin failed: %+v", res)
+	// 3. Get assembled output verbatim.
+	out, stderr, code = runCLI(t, bin, dataDir, "", "get", "root-a")
+	if code != 0 {
+		t.Fatalf("get root-a failed code=%d stderr=%s", code, stderr)
+	}
+	wantOut := "ROOT(B[RAW_FROM_CMD {{literal-not-parsed}} + TEXT_D] | C[TEXT_E])"
+	if out != wantOut {
+		t.Fatalf("get root-a = %q, want %q", out, wantOut)
 	}
 
-	// 4. Probe all upstreams.
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "upstream", "probe", "--all", "--json")
-	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "HyperCortex Mock") || !strings.Contains(res.Stdout, "Local Exec Adapter") {
-		t.Fatalf("upstream probe --all failed: %+v", res)
+	// 4. Forward deps & depth-limited tree inspection.
+	out, stderr, code = runCLI(t, bin, dataDir, "", "preset", "tree", "root-a", "--depth", "1", "--json")
+	if code != 0 {
+		t.Fatalf("preset tree depth=1 failed code=%d stderr=%s", code, stderr)
+	}
+	var treeResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Tree struct {
+				ID       string `json:"id"`
+				Children []struct {
+					ID        string `json:"id"`
+					Truncated bool   `json:"truncated"`
+				} `json:"children"`
+			} `json:"tree"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &treeResp); err != nil || !treeResp.OK || len(treeResp.Data.Tree.Children) != 2 {
+		t.Fatalf("unexpected tree json: %s (err=%v)", out, err)
+	}
+	if !treeResp.Data.Tree.Children[0].Truncated {
+		t.Fatalf("expected depth-1 child to be truncated: %s", out)
 	}
 
-	// 5. Create base preset via --file - (stdin with Chinese UTF-8 & default var).
-	basePreset := `{
-		"description": "中心文档规范基座",
-		"tags": ["core", "docs"],
-		"vars": {
-			"repo": { "required": false, "default": "开发规范仓库" }
-		},
-		"sources": [
-			{
-				"id": "doc-spec",
-				"upstream": "kb",
-				"params": { "repo": "{{repo}}", "noteIds": ["20261205204103396"] }
-			}
-		]
-	}`
-	res = runCLI(t, ectxBin, cwdDir, basePreset, nil, "preset", "set", "core-docs", "--file", "-")
-	if res.ExitCode != 0 {
-		t.Fatalf("preset set core-docs failed: %+v", res)
+	// 5. Reverse callers inspection (who references cmd-leaf?).
+	out, stderr, code = runCLI(t, bin, dataDir, "", "preset", "callers", "cmd-leaf", "--depth", "0", "--json")
+	if code != 0 {
+		t.Fatalf("preset callers failed code=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(out, `"mid-b"`) || !strings.Contains(out, `"root-a"`) {
+		t.Fatalf("expected reverse callers mid-b and root-a, got: %s", out)
 	}
 
-	// Create composite preset including core-docs + exec upstream with required var.
-	compositePreset := `{
-		"description": "开场合集预设",
-		"tags": ["dev"],
-		"includes": ["core-docs"],
-		"vars": {
-			"topic": { "required": true }
-		},
-		"sources": [
-			{
-				"id": "local-brief",
-				"upstream": "local",
-				"params": { "topic": "{{topic}}" }
-			}
-		]
-	}`
-	res = runCLI(t, ectxBin, cwdDir, compositePreset, nil, "preset", "set", "dev-init", "--file", "-")
-	if res.ExitCode != 0 {
-		t.Fatalf("preset set dev-init failed: %+v", res)
+	// 6. Cross-type search (text content + command args).
+	out, stderr, code = runCLI(t, bin, dataDir, "", "search", "RAW_FROM_CMD", "--kind", "command", "--json")
+	if code != 0 || !strings.Contains(out, `"cmd-leaf"`) {
+		t.Fatalf("search command failed code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	out, stderr, code = runCLI(t, bin, dataDir, "", "search", "TEXT_E", "--kind", "text", "--json")
+	if code != 0 || !strings.Contains(out, `"leaf-e"`) {
+		t.Fatalf("search text failed code=%d out=%s stderr=%s", code, out, stderr)
 	}
 
-	// Validate all presets offline.
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "preset", "validate", "--all", "--json")
-	if res.ExitCode != 0 {
-		t.Fatalf("preset validate failed: %+v", res)
+	// 7. Write-time cycle gate blocks leaf-d -> root-a cleanly (exit 6).
+	_, _, code = runCLI(t, bin, dataDir, "", "preset", "set", "leaf-d", "--kind", "text", "--content", "{{root-a}}")
+	if code != 6 {
+		t.Fatalf("expected exit 6 (CYCLE_DETECTED) on write-time cycle, got %d", code)
 	}
 
-	// 6. Dry-run does NOT invoke HTTP upstream.
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "get", "dev-init", "--var", "topic=协议设计", "--dry-run", "--json")
-	if res.ExitCode != 0 || fetchHitCount != 0 {
-		t.Fatalf("dry-run failed or hit upstream: hits=%d res=%+v", fetchHitCount, res)
+	// 8. Runtime pre-flight cycle gate: tamper disk to inject cycle AND place side-effect command BEFORE cycle;
+	// verify command NEVER executes (marker file never created)!
+	marker := filepath.Join(t.TempDir(), "should-not-exist.txt")
+	_, stderr, code = runCLI(t, bin, dataDir, "",
+		"preset", "set", "touch-cmd", "--kind", "command",
+		"--command", helper, "--arg", "touch", "--arg", marker,
+	)
+	if code != 0 {
+		t.Fatalf("set touch-cmd failed: %s", stderr)
+	}
+	_, stderr, code = runCLI(t, bin, dataDir, "", "preset", "set", "cyc-b", "--kind", "text", "--content", "ok")
+	if code != 0 {
+		t.Fatalf("set cyc-b failed: %s", stderr)
+	}
+	_, stderr, code = runCLI(t, bin, dataDir, "", "preset", "set", "cyc-a", "--kind", "text", "--content", "{{touch-cmd}} {{cyc-b}}")
+	if code != 0 {
+		t.Fatalf("set cyc-a failed: %s", stderr)
 	}
 
-	// 7. Live get (text mode, raw mode, and json mode with --vars-file -).
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "get", "dev-init", "--var", "topic=协议设计")
-	if res.ExitCode != 0 ||
-		!strings.Contains(res.Stdout, "来自知识库仓库[开发规范仓库]的核心规范正文") ||
-		!strings.Contains(res.Stdout, "来自本地适配器的主题：协议设计") {
-		t.Fatalf("live get text failed: %+v", res)
+	// Manually corrupt cyc-b.json on disk to point back to cyc-a!
+	cycBPath := filepath.Join(dataDir, "presets", "cyc-b.json")
+	rawB, _ := os.ReadFile(cycBPath)
+	corrupted := strings.Replace(string(rawB), `"ok"`, `"{{cyc-a}}"`, 1)
+	if err := os.WriteFile(cycBPath, []byte(corrupted), 0o644); err != nil {
+		t.Fatalf("corrupt cyc-b.json: %v", err)
+	}
+	_, _, code = runCLI(t, bin, dataDir, "", "get", "cyc-a")
+	if code != 6 {
+		t.Fatalf("expected exit 6 on corrupted disk cycle, got %d", code)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("side-effect command executed despite runtime cycle pre-flight gate!")
 	}
 
-	res = runCLI(t, ectxBin, cwdDir, `{"topic":"钩子注入","repo":"自定义仓库"}`, nil,
-		"get", "dev-init", "--vars-file", "-", "--max-chars", "18", "--json")
-	if res.ExitCode != 0 || !strings.Contains(res.Stdout, `"truncated": true`) || !strings.Contains(res.Stdout, "自定义仓库") {
-		t.Fatalf("live get json with vars-file and max-chars failed: %+v", res)
+	// 9. Index verify & rebuild + guide check.
+	_, stderr, code = runCLI(t, bin, dataDir, "", "index", "rebuild", "--json")
+	if code != 0 {
+		t.Fatalf("index rebuild failed code=%d stderr=%s", code, stderr)
 	}
-
-	// 8. Optimistic lock mismatch & referential protection both return exit code 6.
-	res = runCLI(t, ectxBin, cwdDir, basePreset, nil, "preset", "set", "core-docs", "--file", "-", "--expected-version", "99")
-	if res.ExitCode != exitcode.Conflict {
-		t.Fatalf("expected exit 6 for stale expected-version, got %+v", res)
-	}
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "upstream", "remove", "kb")
-	if res.ExitCode != exitcode.Conflict {
-		t.Fatalf("expected exit 6 for removing referenced upstream, got %+v", res)
-	}
-
-	// 9. Verify ZERO CWD pollution & exact portable data location under <binDir>/ectx-data.
-	cwdEntries, err := os.ReadDir(cwdDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cwdEntries) != 0 {
-		t.Fatalf("CWD was polluted! entries=%v", cwdEntries)
-	}
-	portableDataDir := filepath.Join(binDir, model.DataDirSubfolder)
-	if _, err := os.Stat(filepath.Join(portableDataDir, "presets.json")); err != nil {
-		t.Fatalf("expected portable presets.json in %s: %v", portableDataDir, err)
-	}
-
-	// 10. Explicit invalid --data-dir fails with exit code 3 and NEVER falls back to portable data.
-	badFile := filepath.Join(tmp, "bad-data-dir-file")
-	if err := os.WriteFile(badFile, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	res = runCLI(t, ectxBin, cwdDir, "", nil, "--data-dir", badFile, "preset", "list", "--json")
-	if res.ExitCode != exitcode.ConfigInvalid || strings.Contains(res.Stdout, "core-docs") {
-		t.Fatalf("expected exit 3 without fallback to portable data, got %+v", res)
+	out, stderr, code = runCLI(t, bin, dataDir, "", "guide", "all")
+	if code != 0 || strings.TrimSpace(out) == "" {
+		t.Fatalf("guide all failed code=%d stderr=%s", code, stderr)
 	}
 }
