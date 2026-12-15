@@ -1,64 +1,57 @@
 > 归属：[文档总索引](./README.md)
 
-# 日常使用与钩子接入（`usage`）
-
-完整参数列表请以 `ectx --help` 及各子命令 `--help` 为准；本篇说明日常协作的主线约定与典型用法。
+# 日常检索、索引维护、退出码与钩子用法（`usage`）
 
 ---
 
-## 一、便携数据目录与零污染约束
+## 一、典型工作流
 
-`ectx` 绝不向当前工作目录（CWD）写入任何配置、状态或缓存文件。数据目录解析顺序为：
+1. **摸清现有能力**：先跑 `ectx portal` 查看自定义顶层导读；需要定位具体项时跑 `ectx search <关键词>` 或 `ectx preset list`。
+2. **登记与组合**：用 `ectx preset set` 分别登记外部命令与本地文本，用 `ectx preset tree <ID> --depth 2` 核对嵌套层级，用 `ectx preset callers <ID>` 核对被引用关系。
+3. **预演与拉取**：先用 `ectx get <ID> --dry-run` 检查将触发哪些外部命令，再跑 `ectx get <ID>` 获取最终拼装好的上下文纯文本（适合直接管道给 AI 或作为会话启动钩子）。
 
-1. 命令行全局参数 `--data-dir <目录>`
+---
+
+## 二、跨类型检索（`search`）
+
+`ectx search <关键词>` 同时覆盖文本型预设与程序型预设：
+
+- 检索字段：预设 ID、简介、标签、文本正文（带命中行号与摘要）、外部命令名、参数、工作目录及非敏感环境变量。
+- 过滤选项：`--kind text|command`、`--tag <TAG>`、`--case-sensitive`、`--limit N`、`--json`。
+- 排序确定：精确 ID 命中 > ID 子串 > 简介与标签 > 正文与命令，同分按 ID 字典序排列。
+
+---
+
+## 三、派生 JSON 索引维护
+
+`index.json` 在每次命令行写入时自动原子同步。若怀疑外部工具改动了数据目录，可随时使用：
+
+- `ectx index show`：查看当前索引条目与正向引用摘要。
+- `ectx index verify`：比对 `index.json` 与事实源预设文件是否一致，漂移时返回非零退出码。
+- `ectx index rebuild`：从事实源无损重建 `index.json`。
+
+---
+
+## 四、便携数据目录与安全守则
+
+数据目录按以下优先级解析，且**绝不静默回退**：
+
+1. 全局参数 `--data-dir <DIR>`
 2. 环境变量 `ECTX_DATA_DIR`
-3. 默认便携位置：`<ectx 可执行文件所在目录>/ectx-data/`
+3. 便携默认：`<可执行文件同目录>/ectx-data`（绝不依赖当前工作目录 CWD）
 
-若显式指定的 `--data-dir` 或 `ECTX_DATA_DIR` 指向普通文件、不可写，或目录内状态文件损坏，`ectx` 会直接以退出码 `3` 报错中止，**绝不静默回退到默认目录**。当前生效的数据目录来源可通过 `ectx config show` 查看。
-
----
-
-## 二、复杂入参的文件与 `stdin` 通道
-
-涉及多行中文、嵌套 JSON 参数或特殊符号时，优先使用文件或标准输入通道（`-` 表示读取 `stdin`），避免不同 Shell 的转义陷阱：
-
-- 上游配置：`ectx upstream set <id> --spec-file <路径|->`
-- 预设配方：`ectx preset set <name> --file <路径|->`
-- 单源参数：`ectx preset set <name> --upstream <id> --params-file <路径|->`
-- 运行变量：`ectx get <name> --vars-file <路径|->`
+若显式指定了空值或指向普通文件的路径，立即报错退出（退出码 `3`）。
 
 ---
 
-## 三、三种输出模式
+## 五、语义化退出码
 
-| 模式 | 用途 | 说明 |
+| 退出码 | 语义 | 典型机器错误码 |
 | --- | --- | --- |
-| 默认文本 | 面向 AI 与人类直读 | 每个上下文片段带清晰来源标题、出处元信息与分隔边界；如有可选降级告警或截断提示，会在顶部与对应片段显式标明 |
-| `--raw` | 纯文本管道拼接 | 仅输出纯净内容正文（多段间以换行分隔），适合极简钩子脚本 |
-| `--json` | 机器与程序消费 | 顶层含 `ok`、`command`、`data`、`meta`；其中 `get` 的结果对象位于 `data`（含 `requestId`、`preset`、`resolvedPresets`、`items`、`warnings`、`stats`），失败时顶层含 `error` 对象 |
-
-当传入 `--max-chars <N>`（或配置了 `defaultMaxChars > 0`；传入 `--max-chars 0` 可显式解除上限）且聚合正文超出预算时，`ectx` 会按顺序截断并短路跳过后续上游调用，同时附带显式截断标记（`data.stats.truncated: true`）。
-
----
-
-## 四、语义化退出码
-
-| 退出码 | 语义 | 典型场景 |
-| --- | --- | --- |
-| `0` | 成功 | 正常完成查询、修改或预演 |
-| `1` | 通用/内部执行错误 | 意外 I/O 或内部异常 |
-| `2` | 参数或校验错误 | 未知选项、非法 JSON、预设环路、缺少必选变量 |
-| `3` | 配置或数据目录错误 | `--data-dir` 非法、状态文件损坏 |
-| `4` | 上游通信/协议/业务失败 | 上游不可达、超时、协议版本不匹配、上游返回 `ok: false` |
-| `5` | 目标资源不存在 | 指定的上游或预设不存在 |
-| `6` | 版本冲突或引用受阻 | `--expected-version` 不匹配、删除仍被引用的上游或子预设 |
-
----
-
-## 五、作为上下文钩子接入
-
-`ectx` 本身不绑定任何宿主框架。如需在 AI 会话启动或自动化流程开头自动注入上下文，只需在外部钩子中调用：
-
-- 文本注入：`ectx get <预设名>`（检查退出码 `0` 后把 `stdout` 注入上下文）
-- 结构化注入：`ectx get <预设名> --json`（按 `items` 与 `warnings` 自行拼装）
-- 凭据安全：`ectx upstream show` / `list` 会自动对含 `Authorization`、`Token`、`Key`、`Secret` 字样的请求头与环境变量做脱敏展示。
+| `0` | 成功 | — |
+| `1` | 内部错误 | `INTERNAL_ERROR` |
+| `2` | 参数、校验或占位符语法错误 | `INVALID_ARGUMENT`、`VALIDATION_FAILED`、`PLACEHOLDER_SYNTAX_ERROR` |
+| `3` | 配置、数据目录或存储/索引损坏 | `DATA_DIR_INVALID`、`CONFIG_INVALID`、`STORE_CORRUPT`、`INDEX_OUT_OF_SYNC` |
+| `4` | 外部命令失败、超时或输出超限 | `COMMAND_FAILED`、`COMMAND_TIMEOUT`、`COMMAND_NOT_FOUND`、`OUTPUT_TOO_LARGE` |
+| `5` | 目标不存在或引用断裂 | `PRESET_NOT_FOUND`、`DANGLING_REFERENCE`、`GUIDE_NOT_FOUND` |
+| `6` | 并发版本冲突、循环引用或仍被引用 | `VERSION_CONFLICT`、`CYCLE_DETECTED`、`PRESET_IN_USE` |

@@ -10,7 +10,7 @@ const (
 	Internal        = 1
 	InvalidArgument = 2
 	ConfigInvalid   = 3
-	UpstreamFailed  = 4
+	CommandFailed   = 4
 	NotFound        = 5
 	Conflict        = 6
 )
@@ -86,8 +86,8 @@ func ConflictErr(code, msg string) *AppError {
 	return New(Conflict, code, msg)
 }
 
-func UpstreamErr(code, msg string, cause error) *AppError {
-	return Wrap(UpstreamFailed, code, msg, cause)
+func CommandErr(code, msg string, cause error) *AppError {
+	return Wrap(CommandFailed, code, msg, cause)
 }
 
 func InternalErr(msg string, cause error) *AppError {

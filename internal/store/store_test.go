@@ -1,135 +1,163 @@
-package store
+package store_test
 
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
-	"eucli-ctx/internal/datadir"
 	"eucli-ctx/internal/exitcode"
 	"eucli-ctx/internal/model"
+	"eucli-ctx/internal/store"
 )
 
-func newTestStore(t *testing.T) *Store {
-	t.Helper()
-	dir := datadir.Resolved{Path: t.TempDir(), Source: datadir.SourceFlag, IsOverride: true}
-	return New(dir)
+func TestStoreCRUDCycleGateAndIndexSync(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
+
+	// Save command preset leaf.
+	cmdP, err := st.SavePreset(model.Preset{
+		ID:          "git-status",
+		Kind:        model.KindCommand,
+		Description: "git status output",
+		Tags:        []string{"git", "dev"},
+		Command:     "git",
+		Args:        []string{"status", "--short"},
+	}, store.WriteOptions{})
+	if err != nil {
+		t.Fatalf("SavePreset cmd failed: %v", err)
+	}
+	if cmdP.Version != 1 {
+		t.Fatalf("expected version 1, got %d", cmdP.Version)
+	}
+
+	// Save text preset referencing git-status.
+	txtP, err := st.SavePreset(model.Preset{
+		ID:          "dev-brief",
+		Kind:        model.KindText,
+		Description: "dev brief",
+		Content:     "# Status\n{{git-status}}",
+	}, store.WriteOptions{})
+	if err != nil {
+		t.Fatalf("SavePreset text failed: %v", err)
+	}
+	if txtP.Version != 1 {
+		t.Fatalf("expected version 1, got %d", txtP.Version)
+	}
+
+	// Derived index.json must exist and contain both entries + reverse caller edge.
+	idx, err := st.LoadIndex()
+	if err != nil {
+		t.Fatalf("LoadIndex failed: %v", err)
+	}
+	if len(idx.Entries) != 2 {
+		t.Fatalf("expected 2 index entries, got %d", len(idx.Entries))
+	}
+	if !reflect.DeepEqual(idx.Callers["git-status"], []string{"dev-brief"}) {
+		t.Fatalf("callers[git-status] = %v, want [dev-brief]", idx.Callers["git-status"])
+	}
+	vr, err := st.VerifyIndex()
+	if err != nil || !vr.InSync {
+		t.Fatalf("expected index in sync, got vr=%+v err=%v", vr, err)
+	}
+
+	// Gate 1: self-loop rejected at write time.
+	_, err = st.SavePreset(model.Preset{
+		ID:      "self-loop",
+		Kind:    model.KindText,
+		Content: "{{self-loop}}",
+	}, store.WriteOptions{})
+	if err == nil || exitcode.FromError(err).Code != "CYCLE_DETECTED" {
+		t.Fatalf("expected CYCLE_DETECTED on self-loop, got %v", err)
+	}
+
+	// Gate 1: 2-cycle rejected without altering existing preset.
+	_, err = st.SavePreset(model.Preset{
+		ID:      "loop-b",
+		Kind:    model.KindText,
+		Content: "{{dev-brief}}",
+	}, store.WriteOptions{})
+	if err != nil {
+		t.Fatalf("SavePreset loop-b failed: %v", err)
+	}
+	_, err = st.SavePreset(model.Preset{
+		ID:      "dev-brief",
+		Kind:    model.KindText,
+		Content: "{{loop-b}}",
+	}, store.WriteOptions{})
+	if err == nil || exitcode.FromError(err).Code != "CYCLE_DETECTED" {
+		t.Fatalf("expected CYCLE_DETECTED on 2-cycle, got %v", err)
+	}
+	still, err := st.GetPreset("dev-brief")
+	if err != nil || still.Version != 1 || still.Content != "# Status\n{{git-status}}" {
+		t.Fatalf("rejected cycle mutated disk state: %+v err=%v", still, err)
+	}
+
+	// Dangling reference rejected at write time.
+	_, err = st.SavePreset(model.Preset{
+		ID:      "dangling",
+		Kind:    model.KindText,
+		Content: "{{does-not-exist}}",
+	}, store.WriteOptions{})
+	if err == nil || exitcode.FromError(err).ExitCode != exitcode.NotFound {
+		t.Fatalf("expected NotFound/DANGLING_REFERENCE, got %v", err)
+	}
+
+	// Referential integrity: cannot remove git-status without Force because dev-brief references it.
+	_, err = st.RemovePreset("git-status", store.WriteOptions{})
+	if err == nil || exitcode.FromError(err).Code != "PRESET_IN_USE" {
+		t.Fatalf("expected PRESET_IN_USE, got %v", err)
+	}
+	if _, err := st.RemovePreset("git-status", store.WriteOptions{Force: true}); err != nil {
+		t.Fatalf("forced remove failed: %v", err)
+	}
+
+	// Tamper index.json -> VerifyIndex detects drift -> RebuildIndex repairs it.
+	if err := os.Remove(filepath.Join(dir, "index.json")); err != nil {
+		t.Fatalf("remove index.json failed: %v", err)
+	}
+	vr2, err := st.VerifyIndex()
+	if err != nil || vr2.InSync {
+		t.Fatalf("expected index drift after deleting index.json, got %+v err=%v", vr2, err)
+	}
+	rebuilt, err := st.RebuildIndex()
+	if err != nil || len(rebuilt.Entries) != 2 {
+		t.Fatalf("RebuildIndex failed: %+v err=%v", rebuilt, err)
+	}
 }
 
-func TestConfigOptimisticLockDryRunAndCorruptJSON(t *testing.T) {
-	st := newTestStore(t)
+func TestStoreOptimisticVersionDryRunAndPortal(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New(dir)
 
-	cfg, err := st.LoadConfig()
-	if err != nil {
-		t.Fatalf("load default config failed: %v", err)
-	}
-	if cfg.Version != 0 || cfg.FetchTimeoutMs != model.DefaultFetchTimeoutMs {
-		t.Fatalf("unexpected default config: %+v", cfg)
-	}
-
-	// Dry-run does not touch disk.
-	cfg.FetchTimeoutMs = 12000
-	preview, err := st.SaveConfig(cfg, nil, true)
-	if err != nil {
-		t.Fatalf("dry-run save failed: %v", err)
-	}
-	if preview.Version != 1 {
-		t.Fatalf("expected preview version 1, got %d", preview.Version)
-	}
-	if _, statErr := os.Stat(filepath.Join(st.Dir.Path, configFileName)); !os.IsNotExist(statErr) {
-		t.Fatalf("dry-run should not create config.json")
+	// Portal default empty.
+	p0, err := st.LoadPortal()
+	if err != nil || p0.Version != 0 || p0.Content != "" {
+		t.Fatalf("unexpected default portal: %+v err=%v", p0, err)
 	}
 
-	// Real save with matching expected version 0 succeeds.
-	v0 := int64(0)
-	saved, err := st.SaveConfig(cfg, &v0, false)
-	if err != nil {
-		t.Fatalf("save failed: %v", err)
+	// DryRun must not write portal.
+	pDry, err := st.SavePortal("# Top Portal", store.WriteOptions{DryRun: true})
+	if err != nil || pDry.Version != 1 {
+		t.Fatalf("dry-run portal failed: %+v err=%v", pDry, err)
 	}
-	if saved.Version != 1 {
-		t.Fatalf("expected version 1, got %d", saved.Version)
+	pCheck, _ := st.LoadPortal()
+	if pCheck.Version != 0 {
+		t.Fatalf("dry-run mutated portal on disk")
 	}
 
-	// Stale expected version 0 returns Conflict (exit 6).
-	_, err = st.SaveConfig(cfg, &v0, false)
-	appErr := exitcode.FromError(err)
-	if appErr == nil || appErr.ExitCode != exitcode.Conflict || appErr.Code != "VERSION_CONFLICT" {
+	// Real write + optimistic conflict check.
+	p1, err := st.SavePortal("# Top Portal\n- dev-brief", store.WriteOptions{})
+	if err != nil || p1.Version != 1 {
+		t.Fatalf("SavePortal failed: %+v err=%v", p1, err)
+	}
+	stale := uint64(0)
+	if _, err := st.SavePortal("stale", store.WriteOptions{ExpectedVersion: &stale}); err == nil || exitcode.FromError(err).Code != "VERSION_CONFLICT" {
 		t.Fatalf("expected VERSION_CONFLICT, got %v", err)
 	}
-
-	// Corrupt config.json fails loudly with ConfigInvalid (exit 3).
-	if err := os.WriteFile(filepath.Join(st.Dir.Path, configFileName), []byte("{corrupt"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, err = st.LoadConfig()
-	appErr = exitcode.FromError(err)
-	if appErr == nil || appErr.ExitCode != exitcode.ConfigInvalid {
-		t.Fatalf("expected ConfigInvalid on corrupt json, got %v", err)
-	}
-}
-
-func TestReferentialIntegrityAndRedaction(t *testing.T) {
-	st := newTestStore(t)
-
-	u := model.Upstream{
-		ID:       "kb",
-		Kind:     model.UpstreamKindHTTP,
-		Endpoint: "http://127.0.0.1:18420",
-		Headers: map[string]string{
-			"Authorization": "Bearer super-secret-value",
-			"X-Client":      "ectx",
-		},
-	}
-	savedU, created, err := st.SetUpstream(u, nil, false)
-	if err != nil || !created || savedU.Version != 1 {
-		t.Fatalf("set upstream failed: created=%v ver=%d err=%v", created, savedU.Version, err)
-	}
-
-	safe := savedU.RedactedCopy()
-	if safe.Headers["Authorization"] != model.RedactedPlaceholder {
-		t.Fatalf("expected Authorization redacted, got %q", safe.Headers["Authorization"])
-	}
-	if safe.Headers["X-Client"] != "ectx" {
-		t.Fatalf("non-sensitive header should remain intact, got %q", safe.Headers["X-Client"])
-	}
-
-	basePreset := model.Preset{
-		Name: "base-spec",
-		Sources: []model.SourceSpec{
-			{ID: "s1", Upstream: "kb", Params: map[string]any{"repo": "r1"}},
-		},
-	}
-	if _, _, err := st.SetPreset(basePreset, nil, false); err != nil {
-		t.Fatalf("set base preset failed: %v", err)
-	}
-
-	parentPreset := model.Preset{
-		Name:     "dev-pack",
-		Includes: []string{"base-spec"},
-	}
-	if _, _, err := st.SetPreset(parentPreset, nil, false); err != nil {
-		t.Fatalf("set parent preset failed: %v", err)
-	}
-
-	// Removing upstream referenced by base-spec is blocked without --force.
-	_, err = st.RemoveUpstream("kb", nil, false, false)
-	appErr := exitcode.FromError(err)
-	if appErr == nil || appErr.ExitCode != exitcode.Conflict || appErr.Code != "PRESET_IN_USE" {
-		t.Fatalf("expected PRESET_IN_USE removing upstream, got %v", err)
-	}
-
-	// Removing base-spec included by dev-pack is blocked without --force.
-	_, err = st.RemovePreset("base-spec", nil, false, false)
-	appErr = exitcode.FromError(err)
-	if appErr == nil || appErr.ExitCode != exitcode.Conflict || appErr.Code != "PRESET_IN_USE" {
-		t.Fatalf("expected PRESET_IN_USE removing preset, got %v", err)
-	}
-
-	// Forced removal succeeds.
-	if _, err := st.RemovePreset("base-spec", nil, true, false); err != nil {
-		t.Fatalf("forced remove preset failed: %v", err)
-	}
-	if _, err := st.RemoveUpstream("kb", nil, true, false); err != nil {
-		t.Fatalf("forced remove upstream failed: %v", err)
+	okVer := uint64(1)
+	p2, err := st.ClearPortal(store.WriteOptions{ExpectedVersion: &okVer})
+	if err != nil || p2.Version != 2 || p2.Content != "" {
+		t.Fatalf("ClearPortal failed: %+v err=%v", p2, err)
 	}
 }

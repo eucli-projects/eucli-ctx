@@ -4,51 +4,22 @@ import (
 	"fmt"
 
 	euclictx "eucli-ctx"
-	"eucli-ctx/internal/exitcode"
 )
 
-func (e *runtimeEnv) runHelp(args []string) int {
-	if len(args) == 0 {
-		e.out(rootHelp())
-		return exitcode.OK
-	}
-	return e.showCommandHelp(args[0], args[1:])
-}
-
-func (e *runtimeEnv) showCommandHelp(cmd string, _ []string) int {
-	switch cmd {
-	case "help":
-		e.out(rootHelp())
-	case "get":
-		e.out(getHelp())
-	case "preset":
-		e.out(presetHelp())
-	case "upstream":
-		e.out(upstreamHelp())
-	case "config":
-		e.out(configHelp())
-	case "guide":
-		e.out(guideHelp())
-	case "version":
-		e.out(versionHelp())
-	default:
-		return e.fail(exitcode.InvalidArg(fmt.Sprintf("未知命令 %q（运行 `ectx --help` 查看可用命令）", cmd)))
-	}
-	return exitcode.OK
-}
-
-func rootHelp() string {
-	return fmt.Sprintf(`ectx %s - 面向 AI 与自动化流程的上下文预设聚合与拉取 CLI（eucli-ctx）
+func mainHelpText() string {
+	return fmt.Sprintf(`ectx %s - 极简统一预设上下文聚合 CLI（eucli-ctx）
 
 用法:
   ectx [全局选项] <命令> [子命令] [参数...]
 
 命令:
-  get       按具名预设拉取并聚合上游上下文
-  preset    管理上下文预设（list / show / set / patch / remove / validate）
-  upstream  管理 ECP v1 上游服务与本地适配器（list / show / set / patch / remove / probe）
+  get       按预设名展开嵌套占位符、执行外部命令并聚合输出
+  portal    查看或编辑自定义顶层导读目录（show / set / clear）
+  preset    管理平级预设与依赖图（list / show / set / patch / remove / deps / tree / callers / validate）
+  search    跨文本预设与程序预设执行全文与命令检索
+  index     查看、校验或重建派生 JSON 索引（show / verify / rebuild）
   config    管理全局便携配置（show / set / reset）
-  guide     阅读内嵌多主题体系指南与 ECP v1 协议契约（无参数列目录 / <主题名> / all）
+  guide     阅读内嵌多主题体系指南（无参数列目录 / <主题名> / all）
   version   输出当前版本号
   help      查看命令操作手册
 
@@ -60,162 +31,124 @@ func rootHelp() string {
 
 退出码:
   0  成功
-  1  通用/内部错误（INTERNAL_ERROR）
-  2  参数或校验错误（INVALID_ARGUMENT / VALIDATION_FAILED）
-  3  配置或数据目录错误（DATA_DIR_INVALID / CONFIG_INVALID）
-  4  上游连通/超时/协议/业务失败（UPSTREAM_*）
-  5  目标资源不存在（NOT_FOUND / UPSTREAM_NOT_FOUND / PRESET_NOT_FOUND）
-  6  版本冲突或引用受阻（VERSION_CONFLICT / PRESET_IN_USE）
+  1  内部错误（INTERNAL_ERROR）
+  2  参数、校验或占位符语法错误（INVALID_ARGUMENT / VALIDATION_FAILED / PLACEHOLDER_SYNTAX_ERROR）
+  3  配置、数据目录或存储损坏错误（DATA_DIR_INVALID / CONFIG_INVALID / STORE_CORRUPT）
+  4  外部命令执行失败、超时或输出超限（COMMAND_FAILED / COMMAND_TIMEOUT / OUTPUT_TOO_LARGE）
+  5  目标不存在或引用断裂（PRESET_NOT_FOUND / DANGLING_REFERENCE / GUIDE_NOT_FOUND）
+  6  版本冲突、循环引用或预设仍被引用（VERSION_CONFLICT / CYCLE_DETECTED / PRESET_IN_USE）
 
 查看详情:
-  ectx help <命令>    例如  ectx help get
-  ectx guide          查看体系理念、ECP v1 协议与预设编排指南
+  ectx help <命令>    例如  ectx help preset
+  ectx portal         先看当前维护的顶层预设导读目录
+  ectx guide          查看内嵌多主题体系指南
 `, euclictx.Version())
 }
 
-func getHelp() string {
-	return `ectx get - 按具名预设拉取并聚合上游上下文
+func helpFor(topic string) (string, bool) {
+	switch topic {
+	case "":
+		return mainHelpText(), true
+	case "get":
+		return `ectx get - 展开预设并聚合上下文输出
 
 用法:
-  ectx get <预设名> [选项]
+  ectx get <预设ID> [--dry-run] [--max-chars N] [--max-depth N] [--json]
+
+说明:
+  运行前先执行全链路预检（查环、查断链、查语法），一旦存在循环或缺失目标
+  立即快速报错且不执行任何外部命令。程序型预设的标准输出按纯文本原样回填，
+  绝不做二次占位符解析。
 
 选项:
-  --var <KEY=VALUE>          传入运行时变量（可重复）
-  --vars-file <PATH|->       从 JSON 对象文件或 stdin(-) 读取变量映射
-  --max-chars <N>            覆盖本次输出的字符预算上限（0 表示不限，可覆盖全局默认上限）
-  --fetch-timeout-ms <N>     覆盖本次单步上游拉取超时（毫秒）
-  --dry-run                  仅展开预设、校验变量并输出执行计划，不请求上游
-  --raw                      仅输出纯净内容正文（省去片段元信息边框）
-  --json                     输出结构化 JSON
-
-示例:
-  ectx get dev-init
-  ectx get repo-guide --var repo=eucli-ctx --max-chars 12000
-  ectx get dev-init --dry-run --json
-`
-}
-
-func presetHelp() string {
-	return `ectx preset - 管理上下文预设
+  --dry-run        仅完成全链路预检并展示执行计划与依赖树，不运行任何外部命令
+  --max-chars <N>  限制最终聚合输出的最大字符数（0 表示不限）
+  --max-depth <N>  限制本次展开的最大嵌套深度（0 表示不限）
+`, true
+	case "portal":
+		return `ectx portal - 管理自定义顶层导读目录
 
 用法:
-  ectx preset list [--tag <TAG>] [--json]
-  ectx preset show <名称> [--resolved] [--var K=V ...] [--vars-file <PATH|->] [--json]
-  ectx preset set <名称> (--file <PATH|-> | 快捷参数...) [--expected-version N] [--dry-run] [--json]
-  ectx preset patch <名称> [增量参数...] [--expected-version N] [--dry-run] [--json]
-  ectx preset remove <名称> [--expected-version N] [--force] [--dry-run] [--json]
-  ectx preset validate [<名称> | --all] [--json]
+  ectx portal [show] [--raw] [--json]
+  ectx portal set (--content <TEXT> | --content-file <PATH|-> | --spec-file <PATH|->) [--expected-version N] [--dry-run] [--json]
+  ectx portal clear [--expected-version N] [--dry-run] [--json]
 
-set 快捷参数（整包写入，与 --file 互斥）:
-  --upstream <ID>            指定单个来源的上游标识
-  --params <JSON>            单来源参数 JSON 对象
-  --params-file <PATH|->     从文件或 stdin(-) 读取单来源参数 JSON 对象
-  --source-id <ID>           单来源标识
-  --title <TEXT>             单来源默认标题
-  --optional                 将单来源标记为可选降级
-  --timeout-ms <N>           单来源超时覆盖（毫秒）
-  --include <预设名>          引用子预设（可重复）
-  --desc <TEXT>              预设简介
-  --tag <TAG>                预设标签（可重复）
-
-patch 增量参数（仅改动指定部分，保留其余字段）:
-  --desc <TEXT>              更新预设简介
-  --add-tag <TAG>            追加标签（可重复）
-  --remove-tag <TAG>         移除标签（可重复）
-  --add-include <预设名>     追加引用子预设（可重复）
-  --remove-include <预设名>  移除引用子预设（可重复）
-  --add-source-file <PATH|-> 从 JSON 文件或 stdin(-) 追加/更新一条 source
-  --remove-source <ID>       按来源 ID 移除一条 source
-
-示例:
-  ectx preset set core-docs --file preset.json
-  ectx preset patch core-docs --add-tag v2 --desc "更新说明"
-  ectx preset validate --all
-`
-}
-
-func upstreamHelp() string {
-	return `ectx upstream - 管理 ECP v1 上游提供方
+说明:
+  所有预设存储上完全平级；顶层导读用于手动收敛常用顶层入口、预设 ID 与说明，
+  方便人或 AI 第一眼定位，而不被全量列表刷屏。
+`, true
+	case "preset":
+		return `ectx preset - 管理平级预设、双向引用关系与预检校验
 
 用法:
-  ectx upstream list [--json]
-  ectx upstream show <ID> [--json]
-  ectx upstream set <ID> (--spec-file <PATH|-> | --kind http|exec ...) [--expected-version N] [--dry-run] [--json]
-  ectx upstream patch <ID> [增量参数...] [--expected-version N] [--dry-run] [--json]
-  ectx upstream remove <ID> [--expected-version N] [--force] [--dry-run] [--json]
-  ectx upstream probe [<ID> | --all] [--json]
+  ectx preset list [--kind text|command] [--tag <TAG>] [--json]
+  ectx preset show <ID> [--raw] [--json]
+  ectx preset set <ID> (--spec-file <PATH|-> | --kind text|command ...) [--expected-version N] [--dry-run] [--json]
+  ectx preset patch <ID> [增量参数...] [--expected-version N] [--dry-run] [--json]
+  ectx preset remove <ID> [--expected-version N] [--force] [--dry-run] [--json]
+  ectx preset deps <ID> [--depth N] [--tree] [--json]
+  ectx preset tree <ID> [--depth N] [--json]
+  ectx preset callers <ID> [--depth N] [--tree] [--json]   (别名: rdeps / used-by)
+  ectx preset validate [<ID> | --all] [--json]
 
 set 参数（整包写入，与 --spec-file 互斥）:
-  --kind <http|exec>         传输协议类型
-  --desc <TEXT>              上游简介
-  --endpoint <URL>           http 上游基准地址（如 http://127.0.0.1:18420）
-  --header <KEY=VALUE>       http 请求头（可重复；展示时敏感项自动脱敏）
-  --command <CMD>            exec 上游可执行程序
-  --arg <ARG>                exec 附加参数（可重复）
-  --env <KEY=VALUE>          exec 附加环境变量（可重复；展示时敏感项自动脱敏）
-  --work-dir <DIR>           exec 显式工作目录
-  --connect-timeout-ms <N>   覆盖建连超时（毫秒）
-  --probe-timeout-ms <N>     覆盖探活超时（毫秒）
-  --fetch-timeout-ms <N>     覆盖拉取超时（毫秒）
+  --kind <text|command>      预设形态：本地文本型（text）或外部程序型（command）
+  --desc <TEXT>              预设简介
+  --tag <TAG>                标签（可重复）
+  --content <TEXT>           text 预设正文内容
+  --content-file <PATH|->    从文档或标准输入 '-' 读取 text 预设正文
+  --command <CMD>            command 预设外部可执行程序或解释器
+  --arg <ARG>                command 附加参数（可重复）
+  --env <KEY=VALUE>          command 附加环境变量（可重复；展示时敏感项自动脱敏）
+  --work-dir <DIR>           command 工作目录
+  --timeout-ms <N>           command 单步超时毫秒数（0 使用全局默认）
+  --trim                     裁剪 command 标准输出末尾换行符（默认原样保留）
 
-patch 增量参数（仅改动指定部分，保留现有请求头/环境变量与超时）:
-  --desc <TEXT>              更新简介
-  --endpoint <URL>           更新 http 地址
-  --add-header <K=V>         新增或覆盖单个请求头
-  --remove-header <K>        删除单个请求头
-  --add-env <K=V>            新增或覆盖单个环境变量
-  --remove-env <K>           删除单个环境变量
-  --connect-timeout-ms <N>   更新建连超时（0 恢复全局默认）
-  --probe-timeout-ms <N>     更新探活超时（0 恢复全局默认）
-  --fetch-timeout-ms <N>     更新拉取超时（0 恢复全局默认）
-
---spec-file JSON 示例:
-  {"kind":"http","description":"知识库","endpoint":"http://127.0.0.1:18420","headers":{"Authorization":"Bearer xxx"}}
-`
-}
-
-func configHelp() string {
-	return `ectx config - 管理便携全局配置
+patch 增量参数:
+  --spec-file <PATH|->       传入 JSON 补丁文件或标准输入 '-'
+  --desc / --content / --content-file / --command / --arg / --clear-args
+  --add-env / --remove-env / --add-tag / --remove-tag / --work-dir / --timeout-ms / --trim / --no-trim
+`, true
+	case "search":
+		return `ectx search - 跨文本与外部命令预设执行检索
 
 用法:
-  ectx config show [--json]
-  ectx config set [选项] [--expected-version N] [--dry-run] [--json]
-  ectx config reset --yes [--expected-version N] [--dry-run] [--json]
+  ectx search <关键词> [--kind text|command] [--tag <TAG>] [--case-sensitive] [--limit N] [--json]
 
-set 选项:
-  --connect-timeout-ms <N>   HTTP 建连与 TLS 握手超时（毫秒，默认 3000）
-  --probe-timeout-ms <N>     probe 探活超时（毫秒，默认 5000）
-  --fetch-timeout-ms <N>     单步 fetch 默认超时（毫秒，默认 30000）
-  --max-response-bytes <N>   单次上游响应最大字节数（默认 10485760）
-  --default-max-chars <N>    默认输出字符上限（0 表示不限）
+说明:
+  同时检索预设 ID、简介、标签、文本型正文以及程序型命令与参数；
+  敏感环境变量值永远不参与检索与展示。
+`, true
+	case "index":
+		return `ectx index - 管理派生 JSON 索引（index.json）
 
-示例:
-  ectx config show
-  ectx config set --fetch-timeout-ms 15000 --expected-version 0
-  ectx config reset --dry-run
-`
-}
+用法:
+  ectx index [show] [--json]
+  ectx index verify [--json]
+  ectx index rebuild [--json]
+`, true
+	case "config":
+		return `ectx config - 管理全局便携配置
 
-func guideHelp() string {
-	return `ectx guide - 阅读内嵌多主题体系指南
+用法:
+  ectx config [show] [--json]
+  ectx config set [--default-timeout-ms N] [--max-output-bytes N] [--max-total-chars N] [--max-nesting-depth N] [--dry-run] [--json]
+  ectx config reset [--dry-run] [--json]
+`, true
+	case "guide":
+		return `ectx guide - 阅读内嵌多主题体系指南
 
 用法:
   ectx guide [list | <主题名> | all] [--json]
 
 可用主题:
-  overview   体系概览与职责边界
-  protocol   ECP v1 上游接入协议
-  presets    预设编排与安全写入
-  usage      日常使用与钩子接入
+  overview   体系概览与核心理念（唯一预设实体、平级存储与顶层导读）
+  presets    本地文本型与外部程序型预设写入规范
+  nesting    占位符语法、无限嵌套、双关口防回环与双向引用树
+  usage      日常检索、索引维护、退出码与自动化钩子用法
   all        一次输出全部主题全文
-`
-}
-
-func versionHelp() string {
-	return `ectx version - 输出版本号
-
-用法:
-  ectx version [--json]
-  ectx --version
-`
+`, true
+	default:
+		return "", false
+	}
 }

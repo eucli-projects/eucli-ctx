@@ -1,55 +1,56 @@
 package cli
 
 import (
+	"fmt"
 	"strings"
 
 	"eucli-ctx/internal/exitcode"
 	"eucli-ctx/internal/guide"
 )
 
-func (e *runtimeEnv) runGuide(args []string) int {
+func (a *appContext) cmdGuide(args []string) error {
 	if len(args) > 1 {
-		return e.fail(exitcode.InvalidArg("guide 最多接受一个主题名参数（留空或 list 列目录，all 读全文）"))
+		return exitcode.InvalidArg("用法：ectx guide [list | <主题名> | all] [--json]")
 	}
-	if len(args) == 0 || strings.EqualFold(args[0], "list") {
+	target := "list"
+	if len(args) == 1 {
+		target = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+
+	switch target {
+	case "", "list":
 		topics := guide.List()
-		if e.globals.jsonOutput {
-			_ = e.emitJSON("guide list", map[string]any{"topics": topics})
-			return exitcode.OK
+		if a.jsonMode {
+			return a.writeJSON(map[string]any{"topics": topics})
 		}
-		e.outln("# ectx 可用指南目录")
-		e.outln()
+		_, _ = fmt.Fprintln(a.stdout, "# ectx 可用指南目录")
+		_, _ = fmt.Fprintln(a.stdout)
 		for _, t := range topics {
-			e.outf("- **`%s`**（%s）：%s\n", t.Name, t.Title, t.Summary)
-			e.outf("  - 建议时机：%s\n", t.When)
-			e.outf("  - 获取全文：`ectx guide %s`\n", t.Name)
+			_, _ = fmt.Fprintf(a.stdout, "- **`%s`**（%s）：%s\n", t.Name, t.Title, t.Summary)
 		}
-		e.outln("- **`all`**：一次输出全部指南全文（`ectx guide all`）")
-		return exitcode.OK
-	}
+		_, _ = fmt.Fprintln(a.stdout, "\n运行 `ectx guide <主题名>` 精读单篇，或运行 `ectx guide all` 一次读全。")
+		return nil
 
-	target := strings.TrimSpace(args[0])
-	if strings.EqualFold(target, "all") {
-		content, err := guide.ReadAll()
+	case "all":
+		body, err := guide.ReadAll()
 		if err != nil {
-			return e.fail(err)
+			return err
 		}
-		if e.globals.jsonOutput {
-			_ = e.emitJSON("guide", map[string]any{"topic": "all", "content": content})
-			return exitcode.OK
+		if a.jsonMode {
+			return a.writeJSON(map[string]any{"topic": "all", "content": body})
 		}
-		e.out(content)
-		return exitcode.OK
-	}
+		_, err = fmt.Fprint(a.stdout, body)
+		return err
 
-	topic, content, err := guide.Read(target)
-	if err != nil {
-		return e.fail(err)
+	default:
+		topic, body, err := guide.Read(target)
+		if err != nil {
+			return err
+		}
+		if a.jsonMode {
+			return a.writeJSON(map[string]any{"topic": topic, "content": body})
+		}
+		_, err = fmt.Fprint(a.stdout, body)
+		return err
 	}
-	if e.globals.jsonOutput {
-		_ = e.emitJSON("guide", map[string]any{"topic": topic, "content": content})
-		return exitcode.OK
-	}
-	e.out(content)
-	return exitcode.OK
 }
