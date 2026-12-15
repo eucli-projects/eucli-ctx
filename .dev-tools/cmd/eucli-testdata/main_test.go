@@ -23,7 +23,7 @@ func TestGeneratorDeterminismAppendResetAndOutGuard(t *testing.T) {
 	}
 	t.Setenv("ECTX_DATA_DIR", "")
 
-	// 2. Determinism: same seed produces byte-for-byte identical presets.json.
+	// 2. Determinism: same seed produces byte-for-byte identical index.json.
 	outA := filepath.Join(t.TempDir(), "run-a")
 	outB := filepath.Join(t.TempDir(), "run-b")
 	if _, err := generateData(generateOpts{outDir: outA, preset: "stress", seed: 4242, count: 10}); err != nil {
@@ -32,25 +32,25 @@ func TestGeneratorDeterminismAppendResetAndOutGuard(t *testing.T) {
 	if _, err := generateData(generateOpts{outDir: outB, preset: "stress", seed: 4242, count: 10}); err != nil {
 		t.Fatalf("generate B failed: %v", err)
 	}
-	rawA, err := os.ReadFile(filepath.Join(outA, "data-dir", "presets.json"))
+	rawA, err := os.ReadFile(filepath.Join(outA, "data-dir", "index.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawB, err := os.ReadFile(filepath.Join(outB, "data-dir", "presets.json"))
+	rawB, err := os.ReadFile(filepath.Join(outB, "data-dir", "index.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(rawA, rawB) {
-		t.Fatalf("non-deterministic output for identical seed")
+		t.Fatalf("non-deterministic index.json output for identical seed")
 	}
 
 	// 3. Append adds non-colliding suffix batch.
-	summary, err := generateData(generateOpts{outDir: outA, topics: []string{"edge-degrade"}, seed: 4242, append: true})
+	summary, err := generateData(generateOpts{outDir: outA, topics: []string{"nested-tree"}, seed: 4242, append: true})
 	if err != nil {
 		t.Fatalf("append failed: %v", err)
 	}
-	if summary["presetCount"].(int) <= 11 {
-		t.Fatalf("expected appended preset count > 11, got %v", summary["presetCount"])
+	if summary["presetCount"].(int) <= 12 {
+		t.Fatalf("expected appended preset count > 12, got %v", summary["presetCount"])
 	}
 
 	// 4. Reset refuses unmarked directory, succeeds on marked directory.
