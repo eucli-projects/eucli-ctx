@@ -2,6 +2,12 @@
   "$comment": "eucli-ctx 动作清单（eucli-run.json）：底层按测试主题原子化，上层薄封装按动作名自由叠层编排。",
   "actions": {
     "build": "go build -trimpath -buildvcs=false -ldflags=\"-s -w -buildid=\" -o dist/ectx.exe ./cmd/ectx",
+    "package-cli": {
+      "command": "pwsh -NoProfile -NonInteractive -Command \"go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o dist/ectx.exe ./cmd/ectx | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; @{ path = 'dist/ectx.exe' } | ConvertTo-Json -Compress\"",
+      "artifact": {
+        "path": "path"
+      }
+    },
     "test": "go test -count=1 ./...",
     "vet": "go vet ./...",
     "fmt-check": "pwsh -NoProfile -NonInteractive -Command \"$out = gofmt -l .; if ($out) { $out; exit 1 }\"",
