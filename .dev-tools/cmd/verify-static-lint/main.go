@@ -23,6 +23,7 @@ type cliManifest struct {
 	VersionSource string `json:"versionSource"`
 	Package       struct {
 		WindowsExecutable string   `json:"windowsExecutable"`
+		LinuxExecutable   string   `json:"linuxExecutable"`
 		Include           []string `json:"include"`
 	} `json:"package"`
 }
@@ -47,7 +48,7 @@ func run(args []string) int {
 		return 2
 	}
 
-	if err := checkVersionAndManifest(absRoot, "eucli-ctx", "ectx.exe"); err != nil {
+	if err := checkVersionAndManifest(absRoot, "eucli-ctx", "ectx.exe", "ectx"); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
 		return 1
 	}
@@ -105,7 +106,7 @@ func run(args []string) int {
 	return 0
 }
 
-func checkVersionAndManifest(root, expectedID, expectedExe string) error {
+func checkVersionAndManifest(root, expectedID, expectedWinExe, expectedLinuxExe string) error {
 	vRaw, err := os.ReadFile(filepath.Join(root, "version.json"))
 	if err != nil {
 		return fmt.Errorf("读取 version.json 失败: %w", err)
@@ -132,8 +133,11 @@ func checkVersionAndManifest(root, expectedID, expectedExe string) error {
 	if mf.VersionSource != "version.json" {
 		return fmt.Errorf("eucli-cli.json versionSource=%q，期望 version.json", mf.VersionSource)
 	}
-	if mf.Package.WindowsExecutable != expectedExe {
-		return fmt.Errorf("eucli-cli.json windowsExecutable=%q，期望 %q", mf.Package.WindowsExecutable, expectedExe)
+	if mf.Package.WindowsExecutable != expectedWinExe {
+		return fmt.Errorf("eucli-cli.json windowsExecutable=%q，期望 %q", mf.Package.WindowsExecutable, expectedWinExe)
+	}
+	if mf.Package.LinuxExecutable != expectedLinuxExe {
+		return fmt.Errorf("eucli-cli.json linuxExecutable=%q，期望 %q", mf.Package.LinuxExecutable, expectedLinuxExe)
 	}
 	for _, rel := range mf.Package.Include {
 		full := filepath.Join(root, filepath.FromSlash(rel))
