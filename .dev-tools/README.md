@@ -18,10 +18,11 @@
 | `eucli-testdata`（[cmd/eucli-testdata/main.go](./cmd/eucli-testdata/main.go)） | 测试数据即代码生成器：必备基底 + 主题原子 + 自由叠层预设，固定种子确定性产出，外部目录注入 | 需要演练数据、批量随机预设图、降级/损坏样本时 |
 | `verify-testdata`（[cmd/verify-testdata/main.go](./cmd/verify-testdata/main.go)） | 在系统临时沙箱验证同种子确定性、追加与重置防护，并以真实 `ectx` 二进制消费生成样本且核验零污染 | 验证数据生成器与端到端样本契约时 |
 | `verify-repro-build`（[cmd/verify-repro-build/main.go](./cmd/verify-repro-build/main.go)） | 在两处独立临时目录双次构建正式二进制，核对 SHA-256 逐字节一致与版本号匹配 | 发版前或修改构建参数后核验可复现性时 |
+| `ci-route`（[cmd/ci-route/main.go](./cmd/ci-route/main.go)） | 重型验证默认云端 CI 路由器：核验分支已推送后自动接管/触发 GitHub Actions CI（低频 30 秒等待），离线可用 `*-local` | 理解 `verify-all` / `verify-e2e` 默认路由云端 CI 的逻辑时 |
 
 ## 核心调用方式
 
-日常分层编排统一收口在根目录 [eucli-run.json](../eucli-run.json)（`verify-static`、`verify-unit`、`verify-e2e`、`verify-fast`、`verify-all`），Linux 下可通过 `./.dev-tools/run-action.sh <action>` 直接按同一清单执行。各原子也可直接单调（均支持 `--help`）：
+日常分层编排统一收口在根目录 [eucli-run.json](../eucli-run.json)（轻量 `verify-static` / `verify-unit` / `verify-fast` 默认本机执行；重型 `verify-e2e` / `verify-all` 默认经 `ci-route` 路由到云端 CI，离线本机兜底用 `verify-e2e-local` / `verify-all-local`），Linux 下可通过 `./.dev-tools/run-action.sh <action>` 直接按同一清单执行。各原子也可直接单调（均支持 `--help`）：
 
 ```text
 go -C .dev-tools run ./cmd/verify-static-lint --root ..
