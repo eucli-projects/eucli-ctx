@@ -2,6 +2,7 @@
   "$comment": "eucli-ctx 动作清单（eucli-run.json）：底层按测试主题原子化，上层薄封装按动作名自由叠层编排。",
   "actions": {
     "build": "go build -trimpath -buildvcs=false -ldflags=\"-s -w -buildid=\" -o dist/ectx.exe ./cmd/ectx",
+    "build-linux": "CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags=\"-s -w -buildid=\" -o dist/ectx ./cmd/ectx",
     "package-cli": {
       "command": "pwsh -NoProfile -NonInteractive -Command \"go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o dist/ectx.exe ./cmd/ectx | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; @{ path = 'dist/ectx.exe' } | ConvertTo-Json -Compress\"",
       "artifact": {
@@ -27,6 +28,8 @@
     "verify-unit": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('atom-test-unit','atom-test-property','atom-test-devtools')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
     "verify-e2e": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('atom-test-e2e','atom-verify-testdata','atom-verify-repro-build')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
     "verify-fast": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('verify-static','verify-unit')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
-    "verify-all": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('verify-static','verify-unit','verify-e2e')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\""
+    "verify-all": "pwsh -NoProfile -NonInteractive -Command \"$m = Get-Content -Raw eucli-run.json | ConvertFrom-Json; foreach ($n in @('verify-static','verify-unit','verify-e2e')) { $c = $m.actions.$n; if (-not $c) { Write-Error ('unknown action: ' + $n); exit 1 }; $p = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe'); $p.WorkingDirectory = (Get-Location).Path; $p.Arguments = '/d /c ' + $c; $p.UseShellExecute = $false; $r = [System.Diagnostics.Process]::Start($p); $r.WaitForExit(); if ($r.ExitCode -ne 0) { exit $r.ExitCode } }\"",
+    "ci-status": "gh run list --limit 5",
+    "ci-watch": "gh run watch --interval 30 --exit-status"
   }
 }

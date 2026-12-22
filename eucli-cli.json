@@ -5,6 +5,7 @@
   "versionSource": "version.json",
   "package": {
     "windowsExecutable": "ectx.exe",
+    "linuxExecutable": "ectx",
     "include": [
       "README.md",
       "docs/README.md",

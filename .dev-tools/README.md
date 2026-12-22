@@ -21,7 +21,7 @@
 
 ## 核心调用方式
 
-日常分层编排统一收口在根目录 [eucli-run.json](../eucli-run.json)（`verify-static`、`verify-unit`、`verify-e2e`、`verify-fast`、`verify-all`）。各原子也可直接单调（均支持 `--help`）：
+日常分层编排统一收口在根目录 [eucli-run.json](../eucli-run.json)（`verify-static`、`verify-unit`、`verify-e2e`、`verify-fast`、`verify-all`），Linux 下可通过 `./.dev-tools/run-action.sh <action>` 直接按同一清单执行。各原子也可直接单调（均支持 `--help`）：
 
 ```text
 go -C .dev-tools run ./cmd/verify-static-lint --root ..

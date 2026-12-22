@@ -21,7 +21,15 @@
 
 ## 常用直调命令
 
-- **正式可复现编译**：`go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/ectx.exe ./cmd/ectx`
+- **正式可复现编译（Windows）**：`go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/ectx.exe ./cmd/ectx`
+- **正式可复现编译（Linux）**：`CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/ectx ./cmd/ectx`
+- **Linux 统一动作执行器**：`./.dev-tools/run-action.sh verify-all`（支持 `--list`、`verify-static`、`verify-unit`、`verify-e2e`、`verify-fast`、`verify-all`）
 - **单元测试与黑盒 E2E**：`go test -count=1 ./...`
 - **性能基准采样**：`go test -run NONE -bench . -benchmem ./tests/...`
 - **测试数据生成清单**：`go -C .dev-tools run ./cmd/eucli-testdata list`
+
+## 跨平台与云端 CI
+
+- 本工具支持 Windows（`windows-x86_64`）与 Linux（`linux-x86_64` / `linux-aarch64`）三平台运行与构建；数据目录文件锁与外部命令进程组终止在非 Windows 上采用 `flock` 与进程组信号隔离。
+- 仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 GitHub Actions 运行 `ubuntu-latest` + `windows-latest` 双平台全量验证（含 `golangci-lint`、`gitleaks`、`edm`、Go 竞态单测、属性测试、E2E、测试数据沙箱与可复现构建），并在通过后构建三平台正式二进制。
+- 查看云端 CI 请使用低频命令：`eucli-run run eucli-ctx ci-status` 或 `eucli-run run eucli-ctx ci-watch -- <run-id>`。
