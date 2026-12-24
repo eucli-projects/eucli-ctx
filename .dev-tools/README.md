@@ -13,7 +13,7 @@
 
 | 工具 | 干嘛的 | 什么时候用 |
 | --- | --- | --- |
-| `verify-static-lint`（[cmd/verify-static-lint/main.go](./cmd/verify-static-lint/main.go)） | 版本与发布清单一致性、`gofmt`、`go vet`、`golangci-lint`（根仓与开发套件）及 `edm check` 文档体检 | 提交前或交付自验时 |
+| `verify-static-lint`（[cmd/verify-static-lint/main.go](./cmd/verify-static-lint/main.go)） | 版本与发布清单一致性、`gofmt`、`go vet`、`golangci-lint`（根仓与开发套件）及 `edm check --mode source --strict` 文档与一跳直达体检（自测含两跳与死链负向反证） | 提交前或交付自验时 |
 | `verify-secret-scan`（[cmd/verify-secret-scan/main.go](./cmd/verify-secret-scan/main.go)） | 以仓根 `.gitleaks.toml` 执行工作区、暂存区与全量 Git 历史密钥扫描（自测含隔离临时目录负向反证） | 提交前、推送前或定期安全自检时 |
 | `eucli-testdata`（[cmd/eucli-testdata/main.go](./cmd/eucli-testdata/main.go)） | 测试数据即代码生成器：必备基底 + 主题原子 + 自由叠层预设，固定种子确定性产出，外部目录注入 | 需要演练数据、批量随机预设图、降级/损坏样本时 |
 | `verify-testdata`（[cmd/verify-testdata/main.go](./cmd/verify-testdata/main.go)） | 在系统临时沙箱验证同种子确定性、追加与重置防护，并以真实 `ectx` 二进制消费生成样本且核验零污染 | 验证数据生成器与端到端样本契约时 |

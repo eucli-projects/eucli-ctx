@@ -186,7 +186,7 @@ func checkGolangCILint(bin, dir, label string) error {
 }
 
 func checkEDM(bin, root string) error {
-	stdout, stderr, code, err := toolutil.RunCmd(root, nil, bin, "check", root)
+	stdout, stderr, code, err := toolutil.RunCmd(root, nil, bin, "check", "--mode", "source", "--strict", root)
 	if err != nil {
 		return fmt.Errorf("edm check 执行失败: %w", err)
 	}
