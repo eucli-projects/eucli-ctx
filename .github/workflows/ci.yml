@@ -55,7 +55,7 @@ jobs:
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$dest" gitleaks
           chmod +x "$dest/gitleaks"
-          curl -fsSL "https://github.com/noelle-silva/eucli-cli-release/releases/download/eucli-doc-manager-v0.3.1/edm-linux-x86_64" -o "$dest/edm"
+          curl -fsSL "https://github.com/eucli-projects/eucli-doc-manager/releases/download/eucli-doc-manager-v0.3.1/edm-linux-x86_64" -o "$dest/edm"
           chmod +x "$dest/edm"
           echo "$dest" >> "$GITHUB_PATH"
           "$dest/gitleaks" version
@@ -71,7 +71,7 @@ jobs:
           $zip = Join-Path $env:RUNNER_TEMP "gitleaks.zip"
           Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
-          Invoke-WebRequest -Uri "https://github.com/noelle-silva/eucli-cli-release/releases/download/eucli-doc-manager-v0.3.1/edm.exe" -OutFile (Join-Path $dest "edm.exe")
+          Invoke-WebRequest -Uri "https://github.com/eucli-projects/eucli-doc-manager/releases/download/eucli-doc-manager-v0.3.1/edm.exe" -OutFile (Join-Path $dest "edm.exe")
           Add-Content -Path $env:GITHUB_PATH -Value $dest
           & (Join-Path $dest "gitleaks.exe") version
           & (Join-Path $dest "edm.exe") --version
