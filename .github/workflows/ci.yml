@@ -8,9 +8,13 @@ on:
       - 'feat/**'
       - 'fix/**'
       - 'chore/**'
+    paths-ignore:
+      - '**/*.md'
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - '**/*.md'
 
 permissions:
   contents: read
@@ -45,36 +49,68 @@ jobs:
           version: latest
           install-only: true
 
-      - name: Install gitleaks and edm (Linux)
+      - name: Install gitleaks (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          dest="$RUNNER_TEMP/tools"
+          dest="$RUNNER_TEMP/gitleaks"
           mkdir -p "$dest"
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$dest" gitleaks
           chmod +x "$dest/gitleaks"
-          curl -fsSL "https://github.com/eucli-projects/eucli-doc-manager/releases/download/eucli-doc-manager-v0.3.1/edm-linux-x86_64" -o "$dest/edm"
-          chmod +x "$dest/edm"
           echo "$dest" >> "$GITHUB_PATH"
           "$dest/gitleaks" version
-          "$dest/edm" --version
 
-      - name: Install gitleaks and edm (Windows)
+      - name: Install gitleaks (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $dest = Join-Path $env:RUNNER_TEMP "tools"
+          $dest = Join-Path $env:RUNNER_TEMP "gitleaks"
           New-Item -ItemType Directory -Force -Path $dest | Out-Null
           $zip = Join-Path $env:RUNNER_TEMP "gitleaks.zip"
           Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dest -Force
-          Invoke-WebRequest -Uri "https://github.com/eucli-projects/eucli-doc-manager/releases/download/eucli-doc-manager-v0.3.1/edm.exe" -OutFile (Join-Path $dest "edm.exe")
           Add-Content -Path $env:GITHUB_PATH -Value $dest
           & (Join-Path $dest "gitleaks.exe") version
-          & (Join-Path $dest "edm.exe") --version
+
+      - name: Install edm (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/edm"
+          mkdir -p "$dest"
+          base="https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
+          curl -fsSL "$base/edm-linux-x86_64" -o "$dest/edm"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$dest/SHA256SUMS.txt"
+          expected="$(grep -E '[[:space:]][*]?edm-linux-x86_64$' "$dest/SHA256SUMS.txt" | awk '{print $1}')"
+          actual="$(sha256sum "$dest/edm" | awk '{print $1}')"
+          [ -n "$expected" ] && [ "$expected" = "$actual" ]
+          chmod +x "$dest/edm"
+          echo "$dest" >> "$GITHUB_PATH"
+          "$dest/edm" --version
+
+      - name: Install edm (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dest = Join-Path $env:RUNNER_TEMP "edm"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $base = "https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
+          $exe = Join-Path $dest "edm.exe"
+          $sums = Join-Path $dest "SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$base/edm.exe" -OutFile $exe
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sums
+          $match = (Get-Content $sums | Where-Object { $_ -match '\s+\*?edm\.exe$' } | Select-Object -First 1)
+          if (-not $match) { throw "Missing SHA-256 entry for edm.exe" }
+          $expected = ($match -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "SHA-256 mismatch for edm.exe: expected=$expected actual=$actual" }
+          Add-Content -Path $env:GITHUB_PATH -Value $dest
+          & $exe --version
 
       - name: Static checks (lint, vet, fmt, edm, secret scan, version)
         shell: bash

@@ -13,6 +13,7 @@
     "vet": "go vet ./...",
     "fmt-check": "pwsh -NoProfile -NonInteractive -Command \"$out = gofmt -l .; if ($out) { $out; exit 1 }\"",
     "version": "go run ./cmd/ectx --version",
+    "doc-check": "edm check --strict .",
     "atom-static-lint": "go -C .dev-tools run ./cmd/verify-static-lint --root ..",
     "atom-version-check": "go -C .dev-tools run ./cmd/verify-static-lint --root .. --version-only",
     "atom-secret-scan": "go -C .dev-tools run ./cmd/verify-secret-scan --root .. --mode all",
