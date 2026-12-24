@@ -33,3 +33,8 @@
 - 本工具支持 Windows（`windows-x86_64`）与 Linux（`linux-x86_64` / `linux-aarch64`）三平台运行与构建；数据目录文件锁与外部命令进程组终止在非 Windows 上采用 `flock` 与进程组信号隔离。
 - 仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 GitHub Actions 运行 `ubuntu-latest` + `windows-latest` 双平台全量验证（含 `golangci-lint`、`gitleaks`、`edm`、Go 竞态单测、属性测试、E2E、测试数据沙箱与可复现构建），并在通过后构建三平台正式二进制。
 - 查看云端 CI 请使用低频命令：`eucli-run run eucli-ctx ci-status` 或 `eucli-run run eucli-ctx ci-watch -- <run-id>`。
+
+## 发布（Release）
+
+- **默认方式（云端发布）**：在 GitHub Actions 手动触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)（例如 `gh workflow run release.yml -f dry_run=true` 预演，`gh workflow run release.yml` 正式发布）。底层调用 `eucli-projects/release-workflows/.github/workflows/release-cli.yml@main`，成品发布到本仓 GitHub Releases 并原子更新 `eucli-projects/eucli-cli-release` 的 `catalog.json`；组织公开仓自动继承 `INDEX_REPO_TOKEN`。
+- **可选方式（本地发布）**：仅在明确要求本地执行时，使用同一套零依赖 `eucli-projects/release-workflows` 引擎（`node <release-workflows>/bin/release.mjs cli --repo . ...`），不使用已退役的旧版外部发布 CLI。

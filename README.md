@@ -24,3 +24,8 @@
 | [.dev-tools/README.md](./.dev-tools/README.md) | 开发工具与验证原子总索引：静态门禁、密钥扫描、测试数据生成器、沙箱消费与可复现构建验证 | 执行静态门禁、生成测试数据、跑全量验证或自测工具链时 |
 | [eucli-cli.json](./eucli-cli.json) | `eucli-cli` 发布通道清单 | 本地打包或接入发布流水线时 |
 | [eucli-run.json](./eucli-run.json) | 原子验证动作与分层组合编排（`verify-fast` / `verify-all`） | 执行本地构建或自动化验收时 |
+
+## 发布（Release）
+
+- **默认方式（云端发布）**：在 GitHub Actions 手动触发 [`.github/workflows/release.yml`](./.github/workflows/release.yml)（或命令行执行 `gh workflow run release.yml -f dry_run=true` 预演、`gh workflow run release.yml` 正式发布）。底层调用 `eucli-projects/release-workflows/.github/workflows/release-cli.yml@main`，构建产物后发布到本仓 GitHub Releases 并原子更新 `eucli-projects/eucli-cli-release` 的 `catalog.json`；组织公开仓自动继承 `INDEX_REPO_TOKEN`。
+- **可选方式（本地发布）**：仅在明确要求本地执行时，使用同一套零依赖 `eucli-projects/release-workflows` 引擎（`node <release-workflows>/bin/release.mjs cli --repo . ...`），不使用已退役的旧版外部发布 CLI。
