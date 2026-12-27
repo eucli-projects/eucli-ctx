@@ -5,13 +5,17 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - '**/*.md'
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'docs/*.md'
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - '**/*.md'
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'docs/*.md'
 
 permissions:
   contents: read
@@ -30,7 +34,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
 
     steps:
-      - name: Checkout repository
+      - name: Checkout (full history for secret scan & doc anchors)
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -46,97 +50,105 @@ jobs:
           version: latest
           install-only: true
 
-      - name: Install gitleaks (Linux)
+      - name: Install verified gitleaks (Linux)
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          GITLEAKS_VERSION: 8.30.1
         run: |
           set -euo pipefail
-          dest="$RUNNER_TEMP/gitleaks"
-          mkdir -p "$dest"
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
-          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$dest" gitleaks
-          chmod +x "$dest/gitleaks"
-          echo "$dest" >> "$GITHUB_PATH"
-          "$dest/gitleaks" version
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -fsSL "${base}/${archive}" -o "${tmp_dir}/${archive}"
+          curl -fsSL "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o "${tmp_dir}/checksums.txt"
+          expected="$(awk -v f="${archive}" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${tmp_dir}/checksums.txt")"
+          test -n "$expected"
+          actual="$(sha256sum "${tmp_dir}/${archive}" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          bin_dir="${RUNNER_TEMP}/gitleaks-bin"
+          mkdir -p "$bin_dir"
+          tar -xzf "${tmp_dir}/${archive}" -C "$bin_dir" gitleaks
+          chmod 0755 "${bin_dir}/gitleaks"
+          echo "$bin_dir" >> "$GITHUB_PATH"
 
-      - name: Install gitleaks (Windows)
+      - name: Install verified gitleaks (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          GITLEAKS_VERSION: 8.30.1
         run: |
-          $ErrorActionPreference = "Stop"
-          $dest = Join-Path $env:RUNNER_TEMP "gitleaks"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          $zip = Join-Path $env:RUNNER_TEMP "gitleaks.zip"
-          Invoke-WebRequest -Uri "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip" -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dest -Force
-          Add-Content -Path $env:GITHUB_PATH -Value $dest
-          & (Join-Path $dest "gitleaks.exe") version
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP "gitleaks-install"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $ver = $env:GITLEAKS_VERSION
+          $archive = "gitleaks_${ver}_windows_x64.zip"
+          $base = "https://github.com/gitleaks/gitleaks/releases/download/v${ver}"
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile (Join-Path $tmp $archive)
+          Invoke-WebRequest -Uri "$base/gitleaks_${ver}_checksums.txt" -OutFile (Join-Path $tmp "checksums.txt")
+          $line = Get-Content (Join-Path $tmp "checksums.txt") | Where-Object { $_ -match "\s+\*?$archive$" } | Select-Object -First 1
+          if (-not $line) { throw "Missing checksum for $archive" }
+          $expected = ($line -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $tmp $archive)).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "Checksum mismatch for $archive" }
+          Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $tmp -Force
+          $binDir = Join-Path $env:RUNNER_TEMP "gitleaks-bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Path (Join-Path $tmp "gitleaks.exe") -Destination (Join-Path $binDir "gitleaks.exe") -Force
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Install edm (Linux)
+      - name: Install verified edm (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          dest="$RUNNER_TEMP/edm"
-          mkdir -p "$dest"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
           base="https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
-          curl -fsSL "$base/edm-linux-x86_64" -o "$dest/edm"
-          curl -fsSL "$base/SHA256SUMS.txt" -o "$dest/SHA256SUMS.txt"
-          expected="$(grep -E '[[:space:]][*]?edm-linux-x86_64$' "$dest/SHA256SUMS.txt" | awk '{print $1}')"
-          actual="$(sha256sum "$dest/edm" | awk '{print $1}')"
-          [ -n "$expected" ] && [ "$expected" = "$actual" ]
-          chmod +x "$dest/edm"
-          echo "$dest" >> "$GITHUB_PATH"
-          "$dest/edm" --version
+          asset="edm-linux-x86_64"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+          expected="$(awk -v f="${asset}" '{gsub(/^\*/, "", $2); if ($2 == f) {print $1; exit}}' "${tmp_dir}/SHA256SUMS.txt")"
+          test -n "$expected"
+          curl -fsSL "${base}/${asset}" -o "${tmp_dir}/${asset}"
+          actual="$(sha256sum "${tmp_dir}/${asset}" | awk '{print $1}')"
+          test "$expected" = "$actual"
+          bin_dir="${RUNNER_TEMP}/edm-bin"
+          mkdir -p "$bin_dir"
+          install -m 0755 "${tmp_dir}/${asset}" "${bin_dir}/edm"
+          echo "$bin_dir" >> "$GITHUB_PATH"
 
-      - name: Install edm (Windows)
+      - name: Install verified edm (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          $dest = Join-Path $env:RUNNER_TEMP "edm"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP "edm-install"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           $base = "https://github.com/eucli-projects/eucli-doc-manager/releases/latest/download"
-          $exe = Join-Path $dest "edm.exe"
-          $sums = Join-Path $dest "SHA256SUMS.txt"
-          Invoke-WebRequest -Uri "$base/edm.exe" -OutFile $exe
-          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sums
-          $match = (Get-Content $sums | Where-Object { $_ -match '\s+\*?edm\.exe$' } | Select-Object -First 1)
-          if (-not $match) { throw "Missing SHA-256 entry for edm.exe" }
-          $expected = ($match -split '\s+')[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
-          if ($expected -ne $actual) { throw "SHA-256 mismatch for edm.exe: expected=$expected actual=$actual" }
-          Add-Content -Path $env:GITHUB_PATH -Value $dest
-          & $exe --version
+          $asset = "edm.exe"
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp "SHA256SUMS.txt")
+          $line = Get-Content (Join-Path $tmp "SHA256SUMS.txt") | Where-Object { $_ -match "\s+\*?$asset$" } | Select-Object -First 1
+          if (-not $line) { throw "Missing $asset in SHA256SUMS.txt" }
+          $expected = ($line -split '\s+')[0].ToLowerInvariant()
+          $outPath = Join-Path $tmp $asset
+          Invoke-WebRequest -Uri "$base/$asset" -OutFile $outPath
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $outPath).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "Checksum mismatch for $asset" }
+          $binDir = Join-Path $env:RUNNER_TEMP "edm-bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -Path $outPath -Destination (Join-Path $binDir "edm.exe") -Force
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Static checks (lint, vet, fmt, edm, secret scan, version)
-        shell: bash
-        run: |
-          set -euo pipefail
-          go -C .dev-tools run ./cmd/verify-static-lint --root ..
-          go -C .dev-tools run ./cmd/verify-secret-scan --root .. --mode all
-          go -C .dev-tools run ./cmd/verify-static-lint --root .. --version-only
+      - name: Run unified verification (verify-all-local)
+        run: go -C .dev-tools run ./cmd/run-actions --root .. verify-all-local
 
-      - name: Unit, property, and devtools tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          go test -count=1 ./internal/...
-          go test -count=1 -run "^TestProperty|^Fuzz" ./tests/...
-          go -C .dev-tools test -count=1 ./...
-
-      - name: Race detector tests (Linux)
+      - name: Run Go race detector (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        run: go test -race -count=1 ./internal/...
-
-      - name: E2E, testdata sandbox, and reproducible build verification
-        shell: bash
         run: |
-          set -euo pipefail
-          go test -count=1 -run "^TestE2E" ./tests/...
-          go -C .dev-tools run ./cmd/verify-testdata --root ..
-          go -C .dev-tools run ./cmd/verify-repro-build --root ..
+          go test -race -count=1 ./internal/...
+          go -C .dev-tools test -race -count=1 ./...
 
   build-release-binaries:
     name: Build (${{ matrix.platform }})

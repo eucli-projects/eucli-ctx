@@ -1,197 +1,189 @@
 package main
 
 import (
-	"encoding/json"
+	"bytes"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"time"
 
-	"eucli-ctx-devtools/internal/toolutil"
+	"eucli-ctx-devtools/common/toolutil"
 )
 
-var semverPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+const (
+	lintBinEnvVar = "GOLANGCI_LINT_BIN"
+	lintTimeout   = 180 * time.Second
+)
 
-type versionFile struct {
-	Version string `json:"version"`
-}
-
-type cliManifest struct {
-	ID            string `json:"id"`
-	VersionSource string `json:"versionSource"`
-	Package       struct {
-		WindowsExecutable string   `json:"windowsExecutable"`
-		LinuxExecutable   string   `json:"linuxExecutable"`
-		Include           []string `json:"include"`
-	} `json:"package"`
+var skipLintDirs = map[string]bool{
+	".git": true, "node_modules": true, "dist": true, "dist-app": true,
+	"target": true, "vendor": true, ".tmp": true, ".cache": true,
+	".venv": true, ".pnpm": true, "management": true,
 }
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string) int {
+func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify-static-lint", flag.ContinueOnError)
-	root := fs.String("root", ".", "仓库根目录路径")
-	versionOnly := fs.Bool("version-only", false, "仅校验 version.json 与 eucli-cli.json 一致性")
-	golangciBin := fs.String("golangci-bin", "", "golangci-lint 可执行文件路径")
-	edmBin := fs.String("edm-bin", "", "edm 可执行文件路径")
+	fs.SetOutput(stderr)
+	root := fs.String("root", ".", "目标仓库根目录")
+	lintBin := fs.String("golangci-lint-bin", "", "golangci-lint 可执行文件路径（优先级：CLI > GOLANGCI_LINT_BIN > PATH）")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintf(stdout, "用法: verify-static-lint [选项]\n\n对 .dev-tools 及仓内 Go 模块执行 gofmt、go build、go vet 与 golangci-lint 静态门禁。\n")
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+	}
+
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 
-	absRoot, err := filepath.Abs(*root)
+	absRoot, err := toolutil.CanonicalPath(*root)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] 无法解析 --root: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "[verify-static-lint] %v\n", err)
 		return 2
 	}
-
-	if err := checkVersionAndManifest(absRoot, "eucli-ctx", "ectx.exe", "ectx"); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
-	}
-	fmt.Println("[OK]   version & eucli-cli.json consistency")
-	if *versionOnly {
-		return 0
-	}
-
-	if err := checkGoFmt(absRoot, "root"); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
-	}
-	devToolsDir := filepath.Join(absRoot, ".dev-tools")
-	if err := checkGoFmt(devToolsDir, ".dev-tools"); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
-	}
-	fmt.Println("[OK]   gofmt (root + .dev-tools)")
-
-	if err := checkGoVet(absRoot, "root"); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
-	}
-	if err := checkGoVet(devToolsDir, ".dev-tools"); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
-	}
-	fmt.Println("[OK]   go vet (root + .dev-tools)")
-
-	lintPath, err := toolutil.ResolveBinary(*golangciBin, "GOLANGCI_LINT_BIN", "golangci-lint")
+	bin, source, err := toolutil.ResolveBinary(*lintBin, lintBinEnvVar, "golangci-lint")
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] 未找到 golangci-lint: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "[verify-static-lint] %v\n", err)
 		return 1
 	}
-	if err := checkGolangCILint(lintPath, absRoot, "root"); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
-	}
-	if err := checkGolangCILint(lintPath, devToolsDir, ".dev-tools"); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
-	}
-	fmt.Println("[OK]   golangci-lint (root + .dev-tools)")
 
-	edmPath, err := toolutil.ResolveBinary(*edmBin, "EDM_BIN", "edm")
-	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] 未找到 edm: %v\n", err)
+	modules := discoverGoModules(absRoot)
+	if len(modules) == 0 {
+		_, _ = fmt.Fprintf(stderr, "[verify-static-lint] 未在 %q 下发现任何 Go 模块\n", absRoot)
 		return 1
 	}
-	if err := checkEDM(edmPath, absRoot); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
-		return 1
+
+	for _, mod := range modules {
+		if err := lintModule(bin, mod.dir, mod.cfgPath, stdout, stderr); err != nil {
+			_, _ = fmt.Fprintf(stderr, "[verify-static-lint] FAIL (%s, source=%s): %v\n", mod.dir, source, err)
+			return 1
+		}
+		_, _ = fmt.Fprintf(stdout, "[verify-static-lint] OK (%s, source=%s)\n", mod.dir, source)
 	}
-	fmt.Println("[OK]   edm documentation check")
 	return 0
 }
 
-func checkVersionAndManifest(root, expectedID, expectedWinExe, expectedLinuxExe string) error {
-	vRaw, err := os.ReadFile(filepath.Join(root, "version.json"))
-	if err != nil {
-		return fmt.Errorf("读取 version.json 失败: %w", err)
-	}
-	var vf versionFile
-	if err := json.Unmarshal(vRaw, &vf); err != nil {
-		return fmt.Errorf("解析 version.json 失败: %w", err)
-	}
-	if !semverPattern.MatchString(strings.TrimSpace(vf.Version)) {
-		return fmt.Errorf("version.json 版本号 %q 不符合严格 x.y.z 格式", vf.Version)
-	}
+type goModuleTarget struct {
+	dir     string
+	cfgPath string
+}
 
-	mRaw, err := os.ReadFile(filepath.Join(root, "eucli-cli.json"))
-	if err != nil {
-		return fmt.Errorf("读取 eucli-cli.json 失败: %w", err)
-	}
-	var mf cliManifest
-	if err := json.Unmarshal(mRaw, &mf); err != nil {
-		return fmt.Errorf("解析 eucli-cli.json 失败: %w", err)
-	}
-	if mf.ID != expectedID {
-		return fmt.Errorf("eucli-cli.json id=%q，期望 %q", mf.ID, expectedID)
-	}
-	if mf.VersionSource != "version.json" {
-		return fmt.Errorf("eucli-cli.json versionSource=%q，期望 version.json", mf.VersionSource)
-	}
-	if mf.Package.WindowsExecutable != expectedWinExe {
-		return fmt.Errorf("eucli-cli.json windowsExecutable=%q，期望 %q", mf.Package.WindowsExecutable, expectedWinExe)
-	}
-	if mf.Package.LinuxExecutable != expectedLinuxExe {
-		return fmt.Errorf("eucli-cli.json linuxExecutable=%q，期望 %q", mf.Package.LinuxExecutable, expectedLinuxExe)
-	}
-	for _, rel := range mf.Package.Include {
-		full := filepath.Join(root, filepath.FromSlash(rel))
-		info, err := os.Stat(full)
-		if err != nil || info.IsDir() {
-			return fmt.Errorf("eucli-cli.json package.include 缺少文件: %s", rel)
+func discoverGoModules(absRoot string) []goModuleTarget {
+	var targets []goModuleTarget
+	_ = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
+		if d.IsDir() {
+			if p != absRoot && skipLintDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "go.mod" {
+			return nil
+		}
+		modDir := filepath.Dir(p)
+		targets = append(targets, goModuleTarget{
+			dir:     modDir,
+			cfgPath: filepath.Join(modDir, ".golangci.yml"),
+		})
+		return nil
+	})
+	return targets
+}
+
+func fileExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+func lintModule(lintBin, modDir, cfgPath string, stdout, stderr io.Writer) error {
+	if !fileExists(cfgPath) {
+		return fmt.Errorf("模块 %q 缺少版本化配置文件 %q（禁止静默回退）", modDir, cfgPath)
+	}
+	if err := checkGofmt(modDir); err != nil {
+		return err
+	}
+	if err := runSimpleCmd(modDir, stdout, stderr, "go", "build", "./..."); err != nil {
+		return fmt.Errorf("go build 失败: %w", err)
+	}
+	if err := runSimpleCmd(modDir, stdout, stderr, "go", "vet", "./..."); err != nil {
+		return fmt.Errorf("go vet 失败: %w", err)
+	}
+	if err := runSimpleCmd(modDir, stdout, stderr, lintBin, "config", "verify", "--config", cfgPath); err != nil {
+		return fmt.Errorf("golangci-lint config verify 失败: %w", err)
+	}
+	if err := runSimpleCmd(modDir, stdout, stderr, lintBin, "run", "--allow-serial-runners", "--config", cfgPath, "--max-issues-per-linter=0", "--max-same-issues=0", "./..."); err != nil {
+		return fmt.Errorf("golangci-lint run 失败: %w", err)
 	}
 	return nil
 }
 
-func checkGoFmt(dir, label string) error {
-	stdout, stderr, code, err := toolutil.RunCmd(dir, nil, "gofmt", "-l", ".")
+func checkGofmt(modDir string) error {
+	var goFiles []string
+	err := filepath.WalkDir(modDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() && p != modDir {
+			if skipLintDirs[d.Name()] || fileExists(filepath.Join(p, "go.mod")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".go") {
+			rel, rerr := filepath.Rel(modDir, p)
+			if rerr != nil {
+				return rerr
+			}
+			goFiles = append(goFiles, rel)
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("gofmt (%s) 执行失败: %w", label, err)
+		return err
 	}
-	if code != 0 {
-		return fmt.Errorf("gofmt (%s) 退出码 %d: %s", label, code, strings.TrimSpace(stderr))
+	if len(goFiles) == 0 {
+		return nil
 	}
-	if strings.TrimSpace(stdout) != "" {
-		return fmt.Errorf("gofmt (%s) 发现未格式化文件:\n%s", label, strings.TrimSpace(stdout))
+	ctx, cancel := context.WithTimeout(context.Background(), lintTimeout)
+	defer cancel()
+	args := append([]string{"-l"}, goFiles...)
+	cmd := exec.CommandContext(ctx, "gofmt", args...)
+	cmd.Dir = modDir
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("gofmt 检查执行失败: %w", err)
+	}
+	unformatted := strings.TrimSpace(outBuf.String())
+	if unformatted != "" {
+		return fmt.Errorf("发现未按 gofmt 格式化的文件:\n%s", unformatted)
 	}
 	return nil
 }
 
-func checkGoVet(dir, label string) error {
-	stdout, stderr, code, err := toolutil.RunCmd(dir, nil, "go", "vet", "./...")
-	if err != nil {
-		return fmt.Errorf("go vet (%s) 执行失败: %w", label, err)
-	}
-	if code != 0 {
-		return fmt.Errorf("go vet (%s) 未通过:\n%s%s", label, stdout, stderr)
-	}
-	return nil
-}
-
-func checkGolangCILint(bin, dir, label string) error {
-	stdout, stderr, code, err := toolutil.RunCmd(dir, nil, bin, "run", "./...")
-	if err != nil {
-		return fmt.Errorf("golangci-lint (%s) 执行失败: %w", label, err)
-	}
-	if code != 0 {
-		return fmt.Errorf("golangci-lint (%s) 未通过:\n%s%s", label, stdout, stderr)
-	}
-	return nil
-}
-
-func checkEDM(bin, root string) error {
-	stdout, stderr, code, err := toolutil.RunCmd(root, nil, bin, "check", "--mode", "source", "--strict", root)
-	if err != nil {
-		return fmt.Errorf("edm check 执行失败: %w", err)
-	}
-	if code != 0 {
-		return fmt.Errorf("edm check 未通过:\n%s%s", stdout, stderr)
-	}
-	return nil
+func runSimpleCmd(workDir string, stdout, stderr io.Writer, name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), lintTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = workDir
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
 }

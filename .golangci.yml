@@ -15,6 +15,7 @@ linters:
     - misspell
     - nestif
     - gocognit
+    - depguard
     - forbidigo
   settings:
     staticcheck:
@@ -31,6 +32,15 @@ linters:
       min-complexity: 6
     gocognit:
       min-complexity: 35
+    depguard:
+      rules:
+        isolate-devtools:
+          list-mode: lax
+          files:
+            - "$all"
+          deny:
+            - pkg: "eucli-ctx-devtools"
+              desc: "产品源码禁止导入 .dev-tools 开发治理模块"
     forbidigo:
       forbid:
         - pattern: '^time\.Sleep$'
@@ -44,3 +54,7 @@ linters:
           - nestif
           - forbidigo
           - errcheck
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

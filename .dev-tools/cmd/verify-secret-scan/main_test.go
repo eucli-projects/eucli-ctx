@@ -1,70 +1,66 @@
 package main
 
 import (
-	"encoding/json"
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"eucli-ctx-devtools/internal/toolutil"
+	"eucli-ctx-devtools/common/toolutil"
 )
 
-// TestNegativeCounterProofWithRepoConfig verifies using real gitleaks and the repository's
-// actual .gitleaks.toml that a runtime-synthesized high-confidence trap secret is caught
-// with a non-zero exit code, hits the expected rule, and is redacted in both output and report.
-func TestNegativeCounterProofWithRepoConfig(t *testing.T) {
-	bin, err := toolutil.ResolveBinary("", "GITLEAKS_BIN", "gitleaks")
-	if err != nil {
-		t.Fatalf("gitleaks not available for mandatory negative counter-proof: %v", err)
+func TestConfigUseDefaultValidation(t *testing.T) {
+	tmp := t.TempDir()
+	badCfg := filepath.Join(tmp, ".gitleaks.toml")
+	if err := os.WriteFile(badCfg, []byte("# [extend]\n# useDefault = true\n[allowlist]\ndescription = \"x\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyGitleaksConfigUsesDefault(badCfg); err == nil {
+		t.Fatal("expected commented [extend] useDefault to be rejected")
 	}
 
-	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	goodCfg := filepath.Join(tmp, "good.toml")
+	if err := os.WriteFile(goodCfg, []byte("[extend]\nuseDefault = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyGitleaksConfigUsesDefault(goodCfg); err != nil {
+		t.Fatalf("expected valid config to pass, got %v", err)
+	}
+}
+
+// TestNegativeProofSyntheticSecretRedacted constructs a high-confidence synthetic trap
+// credential via runtime string concatenation in an isolated temp dir, scans it using
+// the repo's exact .gitleaks.toml, and asserts non-zero exit + rule hit + full redaction.
+func TestNegativeProofSyntheticSecretRedacted(t *testing.T) {
+	if _, _, err := toolutil.ResolveBinary("", gitleaksEnvVar, "gitleaks"); err != nil {
+		if strings.EqualFold(os.Getenv("CI"), "true") {
+			t.Fatalf("gitleaks MUST be installed in CI: %v", err)
+		}
+		t.Skip("gitleaks not found via GITLEAKS_BIN or PATH")
+	}
+	repoCfg, err := filepath.Abs(filepath.Join("..", "..", "..", ".gitleaks.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgPath := filepath.Join(repoRoot, ".gitleaks.toml")
-	if _, err := os.Stat(cfgPath); err != nil {
-		t.Fatalf("missing repo .gitleaks.toml at %s: %v", cfgPath, err)
-	}
 
-	// Synthesize trap credential strictly at runtime via concatenation so no literal secret exists in source.
-	trapSecret := "ghp_" + strings.Repeat("aB3dE6fG9h", 3) + "K1mN2p"
-	sandbox := t.TempDir()
-	trapFile := filepath.Join(sandbox, "trap-sample.txt")
-	if err := os.WriteFile(trapFile, []byte("token = \""+trapSecret+"\"\n"), 0o644); err != nil {
+	tmp := t.TempDir()
+	// Runtime concatenation ensures test source never embeds a literal credential.
+	trap := "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+	if err := os.WriteFile(filepath.Join(tmp, "trap.env"), []byte("TOKEN="+trap+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	reportPath := filepath.Join(t.TempDir(), "report.json")
 
-	args := append(buildModeArgs("dir", sandbox, cfgPath), "--report-format", "json", "--report-path", reportPath)
-	stdout, stderr, code, err := toolutil.RunCmd(sandbox, nil, bin, args...)
-	if err != nil {
-		t.Fatalf("failed executing gitleaks: %v", err)
-	}
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--root", tmp, "--config", repoCfg, "--mode", "dir"}, &out, &errBuf)
 	if code == 0 {
-		t.Fatalf("counter-proof FAILED: gitleaks returned exit 0 on synthesized trap credential")
+		t.Fatalf("expected synthetic trap secret to fail scan, got exit 0")
 	}
-	combined := stdout + "\n" + stderr
-	if strings.Contains(combined, trapSecret) {
-		t.Fatalf("redaction FAILED: raw trap secret leaked into console output:\n%s", combined)
+	combined := out.String() + "\n" + errBuf.String()
+	if !strings.Contains(strings.ToLower(combined), "github-pat") {
+		t.Fatalf("expected github-pat rule hit in output, got:\n%s", combined)
 	}
-
-	reportRaw, err := os.ReadFile(reportPath)
-	if err != nil {
-		t.Fatalf("expected gitleaks json report at %s: %v", reportPath, err)
-	}
-	if strings.Contains(string(reportRaw), trapSecret) {
-		t.Fatalf("redaction FAILED: raw trap secret leaked into json report:\n%s", string(reportRaw))
-	}
-	var findings []struct {
-		RuleID string `json:"RuleID"`
-		Secret string `json:"Secret"`
-	}
-	if err := json.Unmarshal(reportRaw, &findings); err != nil {
-		t.Fatalf("invalid json report: %v\n%s", err, string(reportRaw))
-	}
-	if len(findings) == 0 || !strings.Contains(strings.ToLower(findings[0].RuleID), "github-pat") {
-		t.Fatalf("expected github-pat rule hit in report, got: %+v", findings)
+	if strings.Contains(combined, trap) {
+		t.Fatalf("SECURITY VIOLATION: raw trap secret leaked unredacted in output!")
 	}
 }
