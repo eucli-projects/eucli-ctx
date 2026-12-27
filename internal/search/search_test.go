@@ -14,24 +14,24 @@ func TestSearchAcrossTextAndCommandWithoutLeakingSecrets(t *testing.T) {
 			Kind:        model.KindText,
 			Description: "Development architecture checklist",
 			Tags:        []string{"docs", "core"},
-			Content:     "Line 1\nUse HyperCortex for specs\nLine 3",
+			Content:     "Line 1\nUse NoteVault for specs\nLine 3",
 		},
-		"hyp-fetch": {
-			ID:          "hyp-fetch",
+		"kb-fetch": {
+			ID:          "kb-fetch",
 			Kind:        model.KindCommand,
 			Description: "Fetch note from knowledge base",
 			Tags:        []string{"kb"},
-			Command:     "hyp",
-			Args:        []string{"-r", "开发规范仓库", "note", "get"},
+			Command:     "kb-cli",
+			Args:        []string{"-r", "工程手册库", "note", "get"},
 			Env: map[string]string{
-				"HYP_API_TOKEN": "super-secret-xyz-999",
-				"PUBLIC_FLAG":   "visible-value",
+				"KB_API_TOKEN": "super-secret-xyz-999",
+				"PUBLIC_FLAG":  "visible-value",
 			},
 		},
 	}
 
-	// Cross-type search matches text body.
-	hits, err := search.Query(presets, search.Options{Query: "hypercortex"})
+	// Cross-type search matches text body (case-insensitive).
+	hits, err := search.Query(presets, search.Options{Query: "notevault"})
 	if err != nil {
 		t.Fatalf("search text failed: %v", err)
 	}
@@ -40,11 +40,11 @@ func TestSearchAcrossTextAndCommandWithoutLeakingSecrets(t *testing.T) {
 	}
 
 	// Cross-type search matches command & args.
-	hitsCmd, err := search.Query(presets, search.Options{Query: "开发规范仓库", Kind: model.KindCommand})
+	hitsCmd, err := search.Query(presets, search.Options{Query: "工程手册库", Kind: model.KindCommand})
 	if err != nil {
 		t.Fatalf("search cmd failed: %v", err)
 	}
-	if len(hitsCmd) != 1 || hitsCmd[0].ID != "hyp-fetch" {
+	if len(hitsCmd) != 1 || hitsCmd[0].ID != "kb-fetch" {
 		t.Fatalf("unexpected cmd search hits: %+v", hitsCmd)
 	}
 

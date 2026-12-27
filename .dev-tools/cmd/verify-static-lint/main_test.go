@@ -1,71 +1,71 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"eucli-ctx-devtools/internal/toolutil"
+	"eucli-ctx-devtools/common/toolutil"
 )
 
-func TestCheckVersionAndManifest(t *testing.T) {
-	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, "version.json"), []byte(`{"version":"0.1.0"}`), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# ok\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "eucli-cli.json"), []byte(`{
-		"id": "eucli-ctx",
-		"versionSource": "version.json",
-		"package": { "windowsExecutable": "ectx.exe", "linuxExecutable": "ectx", "include": ["README.md"] }
-	}`), 0o644)
-
-	if err := checkVersionAndManifest(dir, "eucli-ctx", "ectx.exe", "ectx"); err != nil {
-		t.Fatalf("expected valid manifest, got %v", err)
-	}
-
-	// Reject non-semver version.
-	_ = os.WriteFile(filepath.Join(dir, "version.json"), []byte(`{"version":"0.1"}`), 0o644)
-	if err := checkVersionAndManifest(dir, "eucli-ctx", "ectx.exe", "ectx"); err == nil {
-		t.Fatal("expected invalid semver error")
-	}
-
-	// Reject missing include file.
-	_ = os.WriteFile(filepath.Join(dir, "version.json"), []byte(`{"version":"0.1.0"}`), 0o644)
-	_ = os.Remove(filepath.Join(dir, "README.md"))
-	if err := checkVersionAndManifest(dir, "eucli-ctx", "ectx.exe", "ectx"); err == nil {
-		t.Fatal("expected missing include error")
-	}
-
-	// Reject missing linuxExecutable.
-	_ = os.WriteFile(filepath.Join(dir, "README.md"), []byte("# ok\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "eucli-cli.json"), []byte(`{
-		"id": "eucli-ctx",
-		"versionSource": "version.json",
-		"package": { "windowsExecutable": "ectx.exe", "include": ["README.md"] }
-	}`), 0o644)
-	if err := checkVersionAndManifest(dir, "eucli-ctx", "ectx.exe", "ectx"); err == nil {
-		t.Fatal("expected missing linuxExecutable error")
+func TestVerifyStaticLintHelp(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--help"}, &out, &errBuf); code != 0 {
+		t.Fatalf("expected --help exit 0, got %d", code)
 	}
 }
 
-func TestCheckEDMBlocksTwoHopAndDeadLink(t *testing.T) {
-	edmBin, err := toolutil.ResolveBinary("", "EDM_BIN", "edm")
-	if err != nil {
-		t.Fatalf("edm not available for mandatory negative counter-proof: %v", err)
-	}
-	sandbox := t.TempDir()
-	_ = os.WriteFile(filepath.Join(sandbox, "README.md"), []byte("# Root\n\n- [Docs](docs/README.md)\n- [Missing](missing.md)\n"), 0o600)
-	_ = os.MkdirAll(filepath.Join(sandbox, "docs"), 0o750)
-	_ = os.WriteFile(filepath.Join(sandbox, "docs", "README.md"), []byte("# Docs\n\n- [Deep](deep.md)\n"), 0o600)
-	_ = os.WriteFile(filepath.Join(sandbox, "docs", "deep.md"), []byte("# Deep\n"), 0o600)
-
-	err = checkEDM(edmBin, sandbox)
-	if err == nil {
-		t.Fatal("expected checkEDM to block two-hop doc chain and dead link")
-	}
-	for _, rule := range []string{"depth-exceeded", "dead-link"} {
-		if !strings.Contains(err.Error(), rule) {
-			t.Fatalf("expected error to mention %q, got:\n%v", rule, err)
+// TestNegativeProofForbidigoAndDepguard verifies our real .golangci.yml v2
+// catches BOTH bare sleep (forbidigo) AND forbidden sibling imports (depguard).
+func TestNegativeProofForbidigoAndDepguard(t *testing.T) {
+	if _, _, err := toolutil.ResolveBinary("", lintBinEnvVar, "golangci-lint"); err != nil {
+		if strings.EqualFold(os.Getenv("CI"), "true") {
+			t.Fatalf("golangci-lint MUST be installed in CI: %v", err)
 		}
+		t.Skip("golangci-lint not found via GOLANGCI_LINT_BIN or PATH")
 	}
+	repoCfg, err := filepath.Abs(filepath.Join("..", "..", ".golangci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes, err := os.ReadFile(repoCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("forbidigo-sleep", func(t *testing.T) {
+		tmp := t.TempDir()
+		_ = os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module badlint\n\ngo 1.24\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, ".golangci.yml"), cfgBytes, 0o644)
+		badSrc := "package main\n\nimport \"time\"\n\nfunc main() {\n\ttime." + "Sleep(time.Millisecond)\n}\n"
+		_ = os.WriteFile(filepath.Join(tmp, "main.go"), []byte(badSrc), 0o644)
+
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--root", tmp}, &out, &errBuf); code == 0 {
+			t.Fatal("expected forbidigo rule to reject bare sleep call")
+		}
+		if !strings.Contains(out.String()+errBuf.String(), "forbidigo") {
+			t.Fatalf("expected forbidigo diagnostic, got:\n%s\n%s", out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("depguard-sibling-cmd", func(t *testing.T) {
+		tmp := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(tmp, "cmd", "a"), 0o755)
+		_ = os.MkdirAll(filepath.Join(tmp, "cmd", "b"), 0o755)
+		_ = os.WriteFile(filepath.Join(tmp, "go.mod"), []byte("module eucli-ctx-devtools\n\ngo 1.24\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, ".golangci.yml"), cfgBytes, 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, "cmd", "b", "b.go"), []byte("package b\n\nfunc Ping() {}\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(tmp, "cmd", "a", "main.go"), []byte("package main\n\nimport \"eucli-ctx-devtools/cmd/b\"\n\nfunc main() { b.Ping() }\n"), 0o644)
+
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--root", tmp}, &out, &errBuf); code == 0 {
+			t.Fatal("expected depguard rule to reject sibling cmd import")
+		}
+		if !strings.Contains(out.String()+errBuf.String(), "depguard") {
+			t.Fatalf("expected depguard diagnostic, got:\n%s\n%s", out.String(), errBuf.String())
+		}
+	})
 }

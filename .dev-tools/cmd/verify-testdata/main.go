@@ -1,118 +1,220 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
-	"eucli-ctx-devtools/internal/toolutil"
+	"eucli-ctx-devtools/common/localinst"
+	"eucli-ctx-devtools/common/testdatagen"
+	"eucli-ctx-devtools/common/toolutil"
+)
+
+const (
+	testdataBuildTimeout = 60 * time.Second
+	testdataRunTimeout   = 30 * time.Second
 )
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string) int {
+func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify-testdata", flag.ContinueOnError)
-	root := fs.String("root", ".", "仓库根目录路径")
-	skipBuild := fs.Bool("skip-build", false, "跳过编译并复用 dist/ectx.exe")
+	fs.SetOutput(stderr)
+	root := fs.String("root", ".", "目标仓库根目录")
+	skipBuild := fs.Bool("skip-build", false, "跳过编译并复用 dist/ectx(.exe)")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintf(stdout, "用法: verify-testdata [--root <DIR>] [--skip-build]\n\n在隔离沙箱验证 eucli-testdata 确定性指纹、增量追加保旧、路径守卫与安全清理，并以真实 ectx 二进制消费全场景样本且核验零污染。\n")
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 
-	absRoot, err := filepath.Abs(*root)
+	absRoot, err := toolutil.CanonicalPath(*root)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] 无法解析 --root: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "[verify-testdata] %v\n", err)
 		return 2
 	}
 
-	beforeStatus, err := toolutil.GitStatusSnapshot(absRoot)
+	_, hasGit := os.Stat(filepath.Join(absRoot, ".git"))
+	sess, err := localinst.NewSession(localinst.SessionOptions{
+		Prefix:   "verify-testdata",
+		RepoRoot: absRoot,
+		SkipGit:  hasGit != nil,
+	})
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "[verify-testdata] 创建隔离会话失败: %v\n", err)
 		return 1
 	}
+	defer func() { _ = sess.Close() }()
 
-	sandbox, err := os.MkdirTemp("", "ectx-verify-testdata-*")
+	genBin, err := buildToolBin(filepath.Join(absRoot, ".dev-tools"), "./cmd/eucli-testdata", filepath.Join(sess.TempDir, exeName("eucli-testdata")))
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] 创建临时沙箱失败: %v\n", err)
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-testdata] 编译 eucli-testdata 失败: %v\n", err)
 		return 1
 	}
-	defer func() { _ = os.RemoveAll(sandbox) }()
-
-	ectxBin, err := prepareEctxBinary(absRoot, sandbox, *skipBuild)
+	ectxBin, err := prepareEctxBinary(absRoot, sess.TempDir, *skipBuild)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-testdata] 编译 ectx 失败: %v\n", err)
 		return 1
 	}
 
-	if err := verifyGeneratorAndConsume(absRoot, sandbox, ectxBin); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
+	if err := verifyGeneratorDeterminismAndConsumption(genBin, ectxBin, absRoot, sess); err != nil {
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-testdata] FAIL (consumption): %v\n", err)
 		return 1
 	}
-
-	afterStatus, err := toolutil.GitStatusSnapshot(absRoot)
-	if err != nil || beforeStatus != afterStatus {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] 验证前后仓库 git status 发生非预期漂移\n")
+	if err := verifyNegativeGuards(genBin, absRoot, sess); err != nil {
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-testdata] FAIL (negative-guards): %v\n", err)
 		return 1
 	}
-
-	fmt.Println("[OK]   verify-testdata passed (determinism + showcase/stress/cycle/corrupt consumption + zero pollution)")
+	if err := sess.VerifyZeroPollution(); err != nil {
+		sess.MarkFailed()
+		_, _ = fmt.Fprintf(stderr, "[verify-testdata] FAIL (zero-pollution): %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "[verify-testdata] PASS (determinism, append, guards, clean, ectx consumption, zero-pollution)\n")
 	return 0
 }
 
-func prepareEctxBinary(absRoot, sandbox string, skipBuild bool) (string, error) {
-	exeName := "ectx"
+func exeName(base string) string {
 	if runtime.GOOS == "windows" {
-		exeName += ".exe"
+		return base + ".exe"
 	}
+	return base
+}
+
+func prepareEctxBinary(absRoot, tempDir string, skipBuild bool) (string, error) {
+	name := exeName("ectx")
 	if skipBuild {
-		candidate := filepath.Join(absRoot, "dist", exeName)
-		if _, err := os.Stat(candidate); err == nil {
+		candidate := filepath.Join(absRoot, "dist", name)
+		if toolutil.PathFileExists(candidate) {
 			return candidate, nil
 		}
 	}
-	outBin := filepath.Join(sandbox, "bin", exeName)
-	stdout, stderr, code, err := toolutil.RunCmd(absRoot, nil, "go", "build", "-trimpath", "-o", outBin, "./cmd/ectx")
-	if err != nil || code != 0 {
-		return "", fmt.Errorf("构建 ectx 失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
+	return buildToolBin(absRoot, "./cmd/ectx", filepath.Join(tempDir, "bin", name))
+}
+
+func buildToolBin(modDir, pkg, outBin string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(outBin), 0o755); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), testdataBuildTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", outBin, pkg)
+	cmd.Dir = modDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return outBin, nil
 }
 
-func verifyGeneratorAndConsume(absRoot, sandbox, ectxBin string) error {
-	devToolsDir := filepath.Join(absRoot, ".dev-tools")
-	genA := filepath.Join(sandbox, "showcase-a")
-	genB := filepath.Join(sandbox, "showcase-b")
+func runBin(binPath string, sess *localinst.Session, extraEnv map[string]string, args ...string) (string, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), testdataRunTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, args...)
+	cmd.Dir = sess.EmptyCWD
+	cmd.Env = sess.IsolatedEnv(extraEnv)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return string(out), 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return string(out), exitErr.ExitCode(), err
+	}
+	return string(out), -1, err
+}
 
-	// 1. Determinism check: two showcase generations with same seed produce identical index.json.
-	for _, outDir := range []string{genA, genB} {
-		stdout, stderr, code, err := toolutil.RunCmd(devToolsDir, nil,
-			"go", "run", "./cmd/eucli-testdata", "generate",
-			"--out", outDir, "--preset", "showcase", "--seed", "20261216", "--repo-root", absRoot,
-		)
-		if err != nil || code != 0 {
-			return fmt.Errorf("eucli-testdata showcase 生成失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
+func verifyGeneratorDeterminismAndConsumption(genBin, ectxBin, absRoot string, sess *localinst.Session) error {
+	left := filepath.Join(sess.DataDir, "showcase-a")
+	right := filepath.Join(sess.DataDir, "showcase-b")
+
+	// 1. Determinism check across full showcase directory fingerprint.
+	for _, outDir := range []string{left, right} {
+		if out, code, err := runBin(genBin, sess, nil,
+			"generate", "--out", outDir, "--repo-root", absRoot, "--preset", "showcase", "--seed", "20261216", "--cmd-bin", ectxBin,
+		); err != nil || code != 0 {
+			return fmt.Errorf("eucli-testdata showcase 生成失败 (code=%d): %w\n%s", code, err, out)
 		}
 	}
-	idxA, err := os.ReadFile(filepath.Join(genA, "data-dir", "index.json"))
+	fpLeft, err := toolutil.DirFingerprint(left)
 	if err != nil {
 		return err
 	}
-	idxB, err := os.ReadFile(filepath.Join(genB, "data-dir", "index.json"))
+	fpRight, err := toolutil.DirFingerprint(right)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(idxA, idxB) {
-		return fmt.Errorf("同种子生成的 showcase index.json 不一致")
+	if diffs := toolutil.DiffFingerprints(fpLeft, fpRight); len(diffs) > 0 {
+		return fmt.Errorf("同种子生成的 showcase 目录指纹不一致: %v", diffs)
 	}
 
 	// 2. Real ectx binary consumes showcase data-dir cleanly.
-	dataDir := filepath.Join(genA, "data-dir")
+	if err := verifyEctxShowcaseConsumption(ectxBin, left, sess); err != nil {
+		return err
+	}
+
+	// 3. Append preserves prior preset files and remains valid to ectx.
+	if out, code, err := runBin(genBin, sess, nil,
+		"generate", "--out", left, "--repo-root", absRoot, "--topic", "nested-tree", "--seed", "20261216", "--cmd-bin", ectxBin, "--append",
+	); err != nil || code != 0 {
+		return fmt.Errorf("--append 追加失败 (code=%d): %w\n%s", code, err, out)
+	}
+	fpAfter, err := toolutil.DirFingerprint(left)
+	if err != nil {
+		return err
+	}
+	for rel, oldHash := range fpLeft {
+		if rel == testdatagen.ManifestFileName || rel == "data-dir/index.json" {
+			continue
+		}
+		if fpAfter[rel] != oldHash {
+			return fmt.Errorf("--append 篡改了既有批次文件 %q", rel)
+		}
+	}
+	if out, code, err := runBin(ectxBin, sess, nil, "--data-dir", filepath.Join(left, "data-dir"), "index", "verify", "--json"); err != nil || code != 0 {
+		return fmt.Errorf("append 后 ectx index verify 失败 (code=%d): %w\n%s", code, err, out)
+	}
+
+	// 4. Stress DAG consumption via real ectx.
+	stressOut := filepath.Join(sess.DataDir, "stress")
+	if err := verifyStressDAGConsumption(genBin, ectxBin, absRoot, stressOut, sess); err != nil {
+		return err
+	}
+
+	// 5. Clean removes generated directories cleanly.
+	for _, target := range []string{left, right, stressOut} {
+		if out, code, err := runBin(genBin, sess, nil, "clean", "--out", target, "--repo-root", absRoot); err != nil || code != 0 {
+			return fmt.Errorf("clean %q 失败 (code=%d): %w\n%s", target, code, err, out)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			return fmt.Errorf("clean 后目录 %q 仍然存在", target)
+		}
+	}
+	return nil
+}
+
+func verifyEctxShowcaseConsumption(ectxBin, genDir string, sess *localinst.Session) error {
+	dataDir := filepath.Join(genDir, "data-dir")
 	checks := [][]string{
 		{"--data-dir", dataDir, "portal"},
 		{"--data-dir", dataDir, "index", "verify", "--json"},
@@ -123,42 +225,39 @@ func verifyGeneratorAndConsume(absRoot, sandbox, ectxBin string) error {
 		{"--data-dir", dataDir, "get", "root-context"},
 	}
 	for _, cmdArgs := range checks {
-		stdout, stderr, code, err := toolutil.RunCmd(sandbox, nil, ectxBin, cmdArgs...)
+		out, code, err := runBin(ectxBin, sess, nil, cmdArgs...)
 		if err != nil || code != 0 {
-			return fmt.Errorf("ectx %v 失败 (code=%d): %w\n%s%s", cmdArgs, code, err, stdout, stderr)
+			return fmt.Errorf("ectx %v 失败 (code=%d): %w\n%s", cmdArgs, code, err, out)
 		}
-		if cmdArgs[2] == "get" && !strings.Contains(stdout, "go version") {
-			return fmt.Errorf("ectx get root-context 未包含外部命令标准输出：%s", stdout)
+		if cmdArgs[2] == "get" && !strings.Contains(out, "ectx ") {
+			return fmt.Errorf("ectx get root-context 未包含外部命令标准输出: %s", out)
 		}
 	}
 
-	// 3. Cycle-data-dir must fail fast with exit code 6.
-	cycleDir := filepath.Join(genA, "cycle-data-dir")
-	stdout, _, code, _ := toolutil.RunCmd(sandbox, nil, ectxBin, "--data-dir", cycleDir, "get", "cyc-a", "--json")
-	if code != 6 || !strings.Contains(stdout, "CYCLE_DETECTED") {
-		return fmt.Errorf("期望回环样本返回退出码 6 且含 CYCLE_DETECTED，实际 code=%d out=%s", code, stdout)
+	cycleDir := filepath.Join(genDir, "cycle-data-dir")
+	out, code, _ := runBin(ectxBin, sess, nil, "--data-dir", cycleDir, "get", "cyc-a", "--json")
+	if code != 6 || !strings.Contains(out, "CYCLE_DETECTED") {
+		return fmt.Errorf("期望回环样本返回退出码 6 且含 CYCLE_DETECTED，实际 code=%d out=%s", code, out)
 	}
 
-	// 4. Corrupt-data-dir must fail fast with exit code 3.
-	corruptDir := filepath.Join(genA, "corrupt-data-dir")
-	_, _, code, _ = toolutil.RunCmd(sandbox, nil, ectxBin, "--data-dir", corruptDir, "preset", "list", "--json")
+	corruptDir := filepath.Join(genDir, "corrupt-data-dir")
+	_, code, _ = runBin(ectxBin, sess, nil, "--data-dir", corruptDir, "preset", "list", "--json")
 	if code != 3 {
 		return fmt.Errorf("期望损坏样本返回退出码 3，实际 code=%d", code)
 	}
+	return nil
+}
 
-	// 5. Stress DAG consumption.
-	stressOut := filepath.Join(sandbox, "stress")
-	stdout, stderr, code, err := toolutil.RunCmd(devToolsDir, nil,
-		"go", "run", "./cmd/eucli-testdata", "generate",
-		"--out", stressOut, "--preset", "stress", "--seed", "777", "--count", "25", "--repo-root", absRoot,
-	)
-	if err != nil || code != 0 {
-		return fmt.Errorf("stress 生成失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
+func verifyStressDAGConsumption(genBin, ectxBin, absRoot, stressOut string, sess *localinst.Session) error {
+	if out, code, err := runBin(genBin, sess, nil,
+		"generate", "--out", stressOut, "--repo-root", absRoot, "--preset", "stress", "--seed", "777", "--count", "25",
+	); err != nil || code != 0 {
+		return fmt.Errorf("stress 生成失败 (code=%d): %w\n%s", code, err, out)
 	}
 	stressData := filepath.Join(stressOut, "data-dir")
-	stdout, stderr, code, err = toolutil.RunCmd(sandbox, nil, ectxBin, "--data-dir", stressData, "preset", "validate", "--all", "--json")
+	out, code, err := runBin(ectxBin, sess, nil, "--data-dir", stressData, "preset", "validate", "--all", "--json")
 	if err != nil || code != 0 {
-		return fmt.Errorf("stress preset validate 失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
+		return fmt.Errorf("stress preset validate 失败 (code=%d): %w\n%s", code, err, out)
 	}
 	var valResp struct {
 		OK   bool `json:"ok"`
@@ -166,9 +265,41 @@ func verifyGeneratorAndConsume(absRoot, sandbox, ectxBin string) error {
 			Count int `json:"count"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal([]byte(stdout), &valResp); err != nil || !valResp.OK || valResp.Data.Count < 25 {
-		return fmt.Errorf("stress validate JSON 异常：%s", stdout)
+	if err := json.Unmarshal([]byte(out), &valResp); err != nil || !valResp.OK || valResp.Data.Count < 25 {
+		return fmt.Errorf("stress validate JSON 异常: %s", out)
+	}
+	return nil
+}
+
+func verifyNegativeGuards(genBin, absRoot string, sess *localinst.Session) error {
+	foreign := filepath.Join(sess.DataDir, "foreign-dir")
+	if err := os.MkdirAll(foreign, 0o755); err != nil {
+		return err
+	}
+	sentinel := filepath.Join(foreign, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("untouched"), 0o644); err != nil {
+		return err
 	}
 
+	badCalls := [][]string{
+		{"generate", "--repo-root", absRoot, "--preset", "minimal"},
+		{"generate", "--out", filepath.Join(absRoot, "illegal-inside"), "--repo-root", absRoot, "--preset", "minimal"},
+		{"generate", "--out", foreign, "--repo-root", absRoot, "--preset", "minimal", "--reset"},
+		{"clean", "--out", foreign, "--repo-root", absRoot},
+	}
+	for _, call := range badCalls {
+		if out, code, err := runBin(genBin, sess, nil, call...); err == nil && code == 0 {
+			return fmt.Errorf("非法调用 %v 竟返回成功: %s", call, out)
+		}
+	}
+	if out, code, err := runBin(genBin, sess, map[string]string{"ECTX_DATA_DIR": foreign},
+		"generate", "--out", foreign, "--repo-root", absRoot, "--preset", "minimal",
+	); err == nil && code == 0 {
+		return fmt.Errorf("ECTX_DATA_DIR 重叠调用竟返回成功: %s", out)
+	}
+	raw, err := os.ReadFile(sentinel)
+	if err != nil || string(raw) != "untouched" {
+		return fmt.Errorf("受保护陌生目录文件被破坏")
+	}
 	return nil
 }
