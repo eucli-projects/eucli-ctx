@@ -42,6 +42,7 @@
     "verify-all": "go -C .dev-tools run ./cmd/ci-route --root .. --action verify-all --local-action verify-all-local",
     "verify-all-local": "go -C .dev-tools run ./cmd/run-actions --root .. verify-static verify-unit verify-instances-local",
     "ci-status": "gh run list --limit 5",
-    "ci-watch": "gh run watch --interval 30 --exit-status"
+    "ci-watch": "gh run watch --interval 30 --exit-status",
+    "ci-logs-sync": "go -C .dev-tools run ./cmd/ci-logs --root .."
   }
 }
