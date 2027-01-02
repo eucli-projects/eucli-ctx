@@ -1,4 +1,5 @@
 /dist/
+.ci-logs/
 /ectx.exe
 /ectx
 *.test
